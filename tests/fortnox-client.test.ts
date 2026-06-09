@@ -42,6 +42,8 @@ function integration(over: Partial<PlatformIntegrationRow> = {}): PlatformIntegr
     trial_ends_at: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString(),
     assigned_tier: null,
     detected_vendor_count: 0,
+    stripe_subscription_id: null,
+    stripe_customer_id: null,
     created_at: new Date().toISOString(),
     ...over,
   };

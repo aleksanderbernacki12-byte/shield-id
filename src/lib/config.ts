@@ -31,6 +31,11 @@ export interface FortnoxConfig {
   tokenUrl: string;
 }
 
+export interface StripeConfig {
+  secretKey: string;
+  webhookSecret: string;
+}
+
 export interface AppConfig {
   nodeEnv: string;
   port: number;
@@ -41,6 +46,7 @@ export interface AppConfig {
   openai: OpenAiConfig;
   twilio: TwilioConfig;
   fortnox: FortnoxConfig;
+  stripe: StripeConfig;
   magicLinkSecret: string;
   cronSecret: string;
 }
@@ -90,6 +96,10 @@ export const config: AppConfig = {
       "FORTNOX_TOKEN_URL",
       "https://apps.fortnox.se/oauth-v1/token",
     ),
+  },
+  stripe: {
+    secretKey: optional("STRIPE_SECRET_KEY"),
+    webhookSecret: optional("STRIPE_WEBHOOK_SECRET"),
   },
   magicLinkSecret: required("MAGIC_LINK_SECRET"),
   cronSecret: optional("CRON_SECRET"),

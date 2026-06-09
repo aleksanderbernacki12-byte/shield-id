@@ -198,6 +198,8 @@ export interface PlatformIntegrationRow {
   trial_ends_at: string;
   assigned_tier: SubscriptionTier | null;
   detected_vendor_count: number;
+  stripe_subscription_id: string | null;
+  stripe_customer_id: string | null;
   created_at: string;
 }
 

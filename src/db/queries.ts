@@ -257,6 +257,42 @@ export async function setSubscriptionStatus(
   return (data as { id: string }[] | null)?.length ?? 0;
 }
 
+// Stripe checkout completed: mark the tenant 'subscribed' and store the Stripe
+// subscription/customer ids so later Stripe events can be resolved back to this
+// integration. Returns rows updated (0 = no matching integration).
+export async function linkStripeSubscription(
+  tenantId: string,
+  platform: string,
+  stripe: { subscriptionId: string | null; customerId: string | null },
+): Promise<number> {
+  const { data, error } = await supabase
+    .from("platform_integrations")
+    .update({
+      subscription_status: "subscribed",
+      stripe_subscription_id: stripe.subscriptionId,
+      stripe_customer_id: stripe.customerId,
+    })
+    .eq("tenant_id", tenantId)
+    .eq("platform", platform)
+    .select("id");
+  if (error) throw error;
+  return (data as { id: string }[] | null)?.length ?? 0;
+}
+
+// Stripe subscription ended / payment failed: pause the integration matched by
+// its stored Stripe subscription id. Returns rows updated (0 = no match).
+export async function pauseByStripeSubscription(
+  subscriptionId: string,
+): Promise<number> {
+  const { data, error } = await supabase
+    .from("platform_integrations")
+    .update({ subscription_status: "paused" })
+    .eq("stripe_subscription_id", subscriptionId)
+    .select("id");
+  if (error) throw error;
+  return (data as { id: string }[] | null)?.length ?? 0;
+}
+
 // ─── vendors (append-only) ─────────────────────────────────────────────────────
 export async function findVendor(
   tenantId: string,

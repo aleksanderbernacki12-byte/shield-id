@@ -345,6 +345,8 @@ describe("Webhook business flow", () => {
       trial_ends_at: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString(),
       assigned_tier: "core",
       detected_vendor_count: 5,
+      stripe_subscription_id: null,
+      stripe_customer_id: null,
       created_at: new Date().toISOString(),
     };
   }
