@@ -102,14 +102,33 @@ describe("GET /verify (idempotent view)", () => {
     expect(res.text).toContain('onsubmit="setTimeout');
   });
 
-  it("is self-contained: inline <style>, no external Tailwind CDN/script", async () => {
+  it("loads Tailwind via the official CDN and uses the centered card layout", async () => {
     db.findAuditByMagicLinkHash.mockResolvedValue(makeAudit());
 
     const res = await request(app).get("/verify?token=abc");
 
-    expect(res.text).toContain("<style>");
-    expect(res.text).not.toContain("cdn.tailwindcss.com");
-    expect(res.text).not.toContain("<script");
+    expect(res.text).toContain("https://cdn.tailwindcss.com");
+    expect(res.text).toContain("max-w-md mx-auto");
+  });
+
+  it("applies RED risk styling for a RED audit", async () => {
+    db.findAuditByMagicLinkHash.mockResolvedValue(makeAudit({ risk_level: "RED" }));
+
+    const res = await request(app).get("/verify?token=abc");
+
+    expect(res.text).toContain("bg-red-50");
+    expect(res.text).toContain("Hög risk identifierad");
+  });
+
+  it("applies YELLOW (amber) risk styling for a YELLOW audit", async () => {
+    db.findAuditByMagicLinkHash.mockResolvedValue(
+      makeAudit({ risk_level: "YELLOW" }),
+    );
+
+    const res = await request(app).get("/verify?token=abc");
+
+    expect(res.text).toContain("bg-amber-50");
+    expect(res.text).toContain("text-amber-900");
   });
 
   it("renders the approved result from DB status without calling Fortnox", async () => {

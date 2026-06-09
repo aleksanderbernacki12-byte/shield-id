@@ -19,11 +19,14 @@ const UNLOCK_STATUS = "Klar";
 
 // ─── view model ────────────────────────────────────────────────────────────────
 interface VerifyView {
+  riskLevel: InvoiceAuditRow["risk_level"];
   vendorName: string;
   orgNumber: string;
   invoiceNumber: string;
   amount: number | null;
   currency: string;
+  bankLabel: string;
+  bankNumber: string;
   /** 0–100 integer, derived from the 0.00–1.00 ai_risk_score column. */
   riskScore: number;
   reasoning: string;
@@ -37,6 +40,8 @@ function buildView(audit: InvoiceAuditRow): VerifyView {
   let orgNumber = "–";
   let amount = audit.amount !== null ? Number(audit.amount) : null;
   let currency = audit.currency ?? "SEK";
+  let bankLabel = "Konto";
+  let bankNumber = "–";
 
   try {
     const universal = adaptFortnoxInvoice(
@@ -47,6 +52,10 @@ function buildView(audit: InvoiceAuditRow): VerifyView {
     if (universal.vendor.orgNumber) orgNumber = universal.vendor.orgNumber;
     if (amount === null) amount = universal.amount;
     if (!audit.currency) currency = universal.currency;
+    if (universal.bankAccount.number) {
+      bankLabel = bankAccountLabel(universal.bankAccount.type);
+      bankNumber = universal.bankAccount.number;
+    }
   } catch (error) {
     logger.warn(
       { err: error, auditId: audit.id },
@@ -55,11 +64,14 @@ function buildView(audit: InvoiceAuditRow): VerifyView {
   }
 
   return {
+    riskLevel: audit.risk_level,
     vendorName,
     orgNumber,
     invoiceNumber: audit.external_invoice_id,
     amount,
     currency,
+    bankLabel,
+    bankNumber,
     riskScore: Math.round((audit.ai_risk_score ?? 0) * 100),
     reasoning: audit.ai_reasoning ?? "Ingen motivering tillgänglig.",
   };
@@ -74,171 +86,169 @@ function escapeHtml(value: string): string {
     .replace(/"/g, "&quot;");
 }
 
-function formatAmount(amount: number | null, currency: string): string {
+function formatAmount(amount: number | null): string {
   if (amount === null) return "Okänt belopp";
   try {
     return new Intl.NumberFormat("sv-SE", {
-      style: "currency",
-      currency: currency || "SEK",
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
     }).format(amount);
   } catch {
-    return `${amount} ${currency}`.trim();
+    return String(amount);
   }
 }
 
-// Inlined CSS — no external stylesheet/script in this security flow, so there is
-// no Flash of Unstyled Content and no third-party dependency on the magic-link page.
-const STYLES = `
-:root { color-scheme: dark; }
-* { box-sizing: border-box; }
-body {
-  margin: 0; min-height: 100vh; display: flex; flex-direction: column;
-  justify-content: space-between; background: #0f172a; color: #e2e8f0;
-  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  -webkit-font-smoothing: antialiased;
+function bankAccountLabel(type: string): string {
+  switch (type) {
+    case "bankgiro":
+      return "Bankgiro";
+    case "plusgiro":
+      return "Plusgiro";
+    case "iban":
+      return "IBAN";
+    default:
+      return "Kontonummer";
+  }
 }
-.wrap { width: 100%; max-width: 28rem; margin: 0 auto; padding: 1rem; }
-.stack > * + * { margin-top: 1rem; }
-.head { text-align: center; padding: 0.5rem 0; }
-.head .eyebrow {
-  font-size: 0.7rem; letter-spacing: 0.15em; text-transform: uppercase;
-  color: #94a3b8; font-family: ui-monospace, monospace;
-}
-.head h1 { margin: 0.25rem 0 0; font-size: 1.25rem; font-weight: 700; color: #fff; }
-.banner { padding: 1rem; border-radius: 0.75rem; }
-.banner-risk {
-  background: rgba(244,63,94,0.10); border: 1px solid rgba(244,63,94,0.30);
-  display: flex; align-items: center; justify-content: space-between;
-}
-.banner-risk .label {
-  margin: 0; font-size: 0.7rem; color: #fb7185; font-family: ui-monospace, monospace;
-  text-transform: uppercase; letter-spacing: 0.08em;
-}
-.banner-risk .score { margin: 0.15rem 0 0; font-size: 1.5rem; font-weight: 800; color: #f43f5e; }
-.banner-risk .score span { font-size: 0.85rem; font-weight: 400; color: #94a3b8; }
-.pulse {
-  height: 0.6rem; width: 0.6rem; border-radius: 9999px; background: #f43f5e;
-  animation: pulse 1.4s ease-in-out infinite;
-}
-@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
-.banner-ok { background: rgba(6,78,59,0.40); border: 1px solid rgba(16,185,129,0.50); color: #34d399; text-align: center; }
-.banner-blocked { background: rgba(76,5,25,0.40); border: 1px solid rgba(244,63,94,0.50); color: #fb7185; text-align: center; }
-.banner h2 { margin: 0; font-size: 1.1rem; font-weight: 700; }
-.banner > p { margin: 0.25rem 0 0; font-size: 0.75rem; opacity: 0.85; }
-.card {
-  background: #1e293b; border: 1px solid rgba(51,65,85,0.6); border-radius: 1rem;
-  padding: 1.25rem; box-shadow: 0 10px 25px rgba(0,0,0,0.3);
-}
-.muted {
-  display: block; margin-bottom: 0.15rem; font-size: 0.7rem; color: #94a3b8;
-  text-transform: uppercase; letter-spacing: 0.06em; font-family: ui-monospace, monospace;
-}
-.vendor { margin: 0; font-size: 1.1rem; font-weight: 700; color: #fff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.org { margin: 0.15rem 0 0; font-size: 0.7rem; color: #94a3b8; font-family: ui-monospace, monospace; }
-.row {
-  display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; margin: 1rem 0;
-  border-top: 1px solid rgba(51,65,85,0.5); border-bottom: 1px solid rgba(51,65,85,0.5); padding: 0.75rem 0;
-}
-.row .val { font-size: 0.9rem; font-weight: 600; color: #e2e8f0; }
-.row .right { text-align: right; }
-.row .amount { font-weight: 800; color: #fff; }
-.report {
-  background: rgba(15,23,42,0.6); border: 1px solid rgba(51,65,85,0.4);
-  border-radius: 0.75rem; padding: 0.75rem; font-size: 0.875rem; color: #cbd5e1; line-height: 1.5;
-}
-.bar {
-  padding: 1rem; background: rgba(2,6,23,0.85); border-top: 1px solid #1e293b;
-  position: sticky; bottom: 0; width: 100%;
-}
-.bar-inner { max-width: 28rem; margin: 0 auto; }
-.actions { display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; margin: 0; }
-.btn {
-  border: 0; font-weight: 700; padding: 1rem; border-radius: 0.75rem; font-size: 0.9rem;
-  cursor: pointer; box-shadow: 0 8px 20px rgba(0,0,0,0.25); -webkit-tap-highlight-color: transparent;
-}
-.btn:disabled { opacity: 0.5; cursor: default; }
-.btn-block { background: #e11d48; color: #fff; }
-.btn-block:active { background: #be123c; }
-.btn-approve { background: #e2e8f0; color: #020617; }
-.btn-approve:active { background: #fff; }
-.bar-note { text-align: center; font-size: 0.7rem; color: #64748b; font-family: ui-monospace, monospace; padding: 0.5rem 0; }
-.notice { text-align: center; color: #e2e8f0; }
-`;
 
+// Risk-driven palette. RED uses red warning colors, YELLOW amber; GREEN/fallback
+// stays neutral slate. Classes are Tailwind utilities (loaded via the CDN below).
+interface RiskTheme {
+  banner: string;
+  label: string;
+  labelText: string;
+  scoreText: string;
+  dot: string;
+  ping: string;
+  blockBtn: string;
+}
+
+function riskTheme(level: InvoiceAuditRow["risk_level"]): RiskTheme {
+  if (level === "RED") {
+    return {
+      banner: "bg-red-50 border-red-200",
+      label: "Hög risk identifierad",
+      labelText: "text-red-700",
+      scoreText: "text-red-900",
+      dot: "bg-red-500",
+      ping: "bg-red-400",
+      blockBtn: "bg-red-600 hover:bg-red-700 active:bg-red-800",
+    };
+  }
+  if (level === "YELLOW") {
+    return {
+      banner: "bg-amber-50 border-amber-200",
+      label: "Avvikelse upptäckt",
+      labelText: "text-amber-700",
+      scoreText: "text-amber-900",
+      dot: "bg-amber-500",
+      ping: "bg-amber-400",
+      blockBtn: "bg-amber-600 hover:bg-amber-700 active:bg-amber-800",
+    };
+  }
+  return {
+    banner: "bg-slate-50 border-slate-200",
+    label: "Granskning",
+    labelText: "text-slate-500",
+    scoreText: "text-slate-900",
+    dot: "bg-slate-400",
+    ping: "bg-slate-300",
+    blockBtn: "bg-slate-700 hover:bg-slate-800 active:bg-slate-900",
+  };
+}
+
+// Official Tailwind CDN + Inter (Tailwind's default sans is kept as the fallback
+// stack). A tiny inline <style> only sets the font so there is no FOUC.
 function htmlPage(title: string, body: string): string {
   return `<!doctype html>
 <html lang="sv">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escapeHtml(title)} — Shield-ID</title>
-<style>${STYLES}</style>
+<script src="https://cdn.tailwindcss.com"></script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<style>body{font-family:'Inter',ui-sans-serif,system-ui,-apple-system,'Segoe UI',sans-serif}</style>
 </head>
-<body>
+<body class="min-h-screen bg-slate-100 text-slate-900 antialiased">
 ${body}
 </body>
 </html>`;
 }
 
-const HEADER = `<header class="head">
-  <div class="eyebrow">Shield-ID Security</div>
-  <h1>Fakturaanalys</h1>
+const SHIELD_SVG = `<svg viewBox="0 0 24 24" fill="currentColor" class="h-5 w-5" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 8.5 8 11 4.6-2.5 8-6 8-11V5l-8-3Z"/></svg>`;
+
+const HEADER = `<header class="mb-5 flex items-center gap-3">
+  <div class="flex h-9 w-9 items-center justify-center rounded-lg bg-slate-900 text-white">${SHIELD_SVG}</div>
+  <div class="leading-tight">
+    <div class="text-[11px] font-semibold uppercase tracking-[0.2em] text-slate-400">Shield-ID</div>
+    <div class="text-sm font-semibold text-slate-700">Fakturaanalys</div>
+  </div>
 </header>`;
 
-const NOTE_FOOTER = `<footer class="bar"><div class="bar-inner bar-note">Shield-ID Audit Log • Engångslänk verifierad</div></footer>`;
+const NOTE_FOOTER = `<p class="mx-auto max-w-md px-6 pb-8 text-center text-[11px] text-slate-400">Shield-ID Audit Log • Engångslänk verifierad</p>`;
 
-function invoiceCard(view: VerifyView): string {
-  return `<main class="card">
-    <div>
-      <span class="muted">Leverantör</span>
-      <h2 class="vendor">${escapeHtml(view.vendorName)}</h2>
-      <p class="org">Org.nr: ${escapeHtml(view.orgNumber)}</p>
-    </div>
-    <div class="row">
-      <div>
-        <span class="muted">Fakturanr</span>
-        <div class="val">${escapeHtml(view.invoiceNumber)}</div>
-      </div>
-      <div class="right">
-        <span class="muted">Belopp</span>
-        <div class="val amount">${escapeHtml(formatAmount(view.amount, view.currency))}</div>
-      </div>
-    </div>
-    <div>
-      <span class="muted">AI Granskningsrapport</span>
-      <div class="report">${escapeHtml(view.reasoning)}</div>
-    </div>
-  </main>`;
+function card(inner: string, extra = ""): string {
+  return `<main class="max-w-md mx-auto my-8 bg-white rounded-xl shadow-lg border border-slate-200 p-6 ${extra}">${inner}</main>`;
 }
 
-// Pending RED flag: risk banner, invoice card, and the single-use action form.
+// Invoice facts: vendor, amount, currency, invoice no. and bankgiro/plusgiro.
+function invoiceDetails(view: VerifyView): string {
+  return `
+    <div>
+      <span class="text-xs uppercase tracking-wide text-slate-400">Leverantör</span>
+      <h2 class="truncate text-lg font-bold text-slate-900">${escapeHtml(view.vendorName)}</h2>
+      <p class="text-xs text-slate-400">Org.nr: ${escapeHtml(view.orgNumber)}</p>
+    </div>
+    <dl class="my-4 grid grid-cols-2 gap-x-4 gap-y-3 border-y border-slate-100 py-4">
+      <div>
+        <dt class="text-xs uppercase tracking-wide text-slate-400">Belopp</dt>
+        <dd class="text-base font-bold text-slate-900">${escapeHtml(formatAmount(view.amount))}</dd>
+      </div>
+      <div class="text-right">
+        <dt class="text-xs uppercase tracking-wide text-slate-400">Valuta</dt>
+        <dd class="text-base font-semibold text-slate-700">${escapeHtml(view.currency)}</dd>
+      </div>
+      <div>
+        <dt class="text-xs uppercase tracking-wide text-slate-400">Fakturanr</dt>
+        <dd class="text-sm font-semibold text-slate-700">${escapeHtml(view.invoiceNumber)}</dd>
+      </div>
+      <div class="text-right">
+        <dt class="text-xs uppercase tracking-wide text-slate-400">${escapeHtml(view.bankLabel)}</dt>
+        <dd class="text-sm font-semibold text-slate-700">${escapeHtml(view.bankNumber)}</dd>
+      </div>
+    </dl>
+    <div>
+      <span class="text-xs uppercase tracking-wide text-slate-400">AI Granskningsrapport</span>
+      <p class="mt-1 rounded-lg border border-slate-100 bg-slate-50 p-3 text-sm leading-relaxed text-slate-600">${escapeHtml(view.reasoning)}</p>
+    </div>`;
+}
+
+// Pending flag: risk banner, invoice card, and the single-use action form.
 // The setTimeout(0) in onsubmit defers the button-freeze until after the browser
 // has already built the form-data entry list, so the clicked button's name/value
 // is included in the POST while still preventing a double-tap on flaky mobile.
 function renderDecisionPage(view: VerifyView, token: string): string {
-  const content = `<div class="wrap stack">
-    ${HEADER}
-    <div class="banner banner-risk">
+  const t = riskTheme(view.riskLevel);
+  const inner = `${HEADER}
+    <div class="mb-5 flex items-center justify-between rounded-lg border ${t.banner} p-4">
       <div>
-        <p class="label">Hög risk identifierad</p>
-        <p class="score">${view.riskScore}% <span>Riskscore</span></p>
+        <p class="text-xs font-semibold uppercase tracking-wide ${t.labelText}">${t.label}</p>
+        <p class="mt-0.5 text-2xl font-extrabold ${t.scoreText}">${view.riskScore}% <span class="text-sm font-medium text-slate-500">riskscore</span></p>
       </div>
-      <div class="pulse"></div>
+      <span class="relative flex h-3 w-3">
+        <span class="absolute inline-flex h-full w-full animate-ping rounded-full ${t.ping} opacity-75"></span>
+        <span class="relative inline-flex h-3 w-3 rounded-full ${t.dot}"></span>
+      </span>
     </div>
-    ${invoiceCard(view)}
-  </div>`;
-
-  const footer = `<footer class="bar">
-    <div class="bar-inner">
-      <form method="post" action="/verify/action" class="actions" onsubmit="setTimeout(() => { this.querySelectorAll('button').forEach(b => b.disabled = true); }, 0);">
-        <input type="hidden" name="token" value="${escapeHtml(token)}">
-        <button type="submit" name="action" value="block" class="btn btn-block">Spärra faktura</button>
-        <button type="submit" name="action" value="approve" class="btn btn-approve">Godkänn &amp; lås upp</button>
-      </form>
-    </div>
-  </footer>`;
-
-  return htmlPage("Granska faktura", content + footer);
+    ${invoiceDetails(view)}
+    <form method="post" action="/verify/action" class="mt-6 grid grid-cols-1 gap-3" onsubmit="setTimeout(() => { this.querySelectorAll('button').forEach(b => b.disabled = true); }, 0);">
+      <input type="hidden" name="token" value="${escapeHtml(token)}">
+      <button type="submit" name="action" value="approve" class="w-full rounded-lg bg-emerald-600 px-4 py-3.5 text-base font-semibold text-white shadow-sm transition hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-50">Godkänn &amp; lås upp</button>
+      <button type="submit" name="action" value="block" class="w-full rounded-lg ${t.blockBtn} px-4 py-3.5 text-base font-semibold text-white shadow-sm transition disabled:opacity-50">Spärra faktura</button>
+    </form>`;
+  return htmlPage("Granska faktura", card(inner) + NOTE_FOOTER);
 }
 
 // Terminal state, read from the DB: approved (unlocked) or blocked (still locked).
@@ -248,28 +258,28 @@ function renderResultPage(
 ): string {
   const banner =
     status === "approved"
-      ? `<div class="banner banner-ok"><h2>✓ Fakturan är godkänd</h2><p>Status har synkroniserats och låsts upp i Fortnox.</p></div>`
-      : `<div class="banner banner-blocked"><h2>✕ Fakturan har blockerats</h2><p>Fakturan förblir låst och kontot är flaggat.</p></div>`;
+      ? `<div class="mb-5 rounded-lg border border-emerald-200 bg-emerald-50 p-4 text-center">
+      <p class="text-base font-bold text-emerald-800">✓ Fakturan är godkänd</p>
+      <p class="mt-1 text-sm text-emerald-700">Status har synkroniserats och låsts upp i Fortnox.</p>
+    </div>`
+      : `<div class="mb-5 rounded-lg border border-red-200 bg-red-50 p-4 text-center">
+      <p class="text-base font-bold text-red-900">✕ Fakturan har blockerats</p>
+      <p class="mt-1 text-sm text-red-700">Fakturan förblir låst och kontot är flaggat.</p>
+    </div>`;
 
-  const content = `<div class="wrap stack">
-    ${HEADER}
-    ${banner}
-    ${invoiceCard(view)}
-  </div>`;
-
+  const inner = `${HEADER}${banner}${invoiceDetails(view)}`;
   return htmlPage(
     status === "approved" ? "Godkänd" : "Blockerad",
-    content + NOTE_FOOTER,
+    card(inner) + NOTE_FOOTER,
   );
 }
 
 // Styled message for invalid / expired / already-handled / error states.
 function renderNotice(title: string, message: string): string {
-  const content = `<div class="wrap stack">
-    ${HEADER}
-    <main class="card notice"><p>${escapeHtml(message)}</p></main>
-  </div>`;
-  return htmlPage(title, content + NOTE_FOOTER);
+  const inner = `${HEADER}
+    <h1 class="text-lg font-bold text-slate-900">${escapeHtml(title)}</h1>
+    <p class="mt-2 text-sm text-slate-600">${escapeHtml(message)}</p>`;
+  return htmlPage(title, card(inner, "text-center") + NOTE_FOOTER);
 }
 
 // PRG: every action ends by redirecting the browser back to the GET view, so the
