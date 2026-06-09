@@ -181,13 +181,14 @@ export async function bumpDetectedVendorCount(
 
 // ─── subscription lifecycle sweeps (cross-tenant maintenance) ───────────────────
 // Both are single bulk UPDATEs whose WHERE clause is the guard, so they are
-// race-free (no read-then-write). They return the number of rows moved.
+// race-free (no read-then-write). They return the tenant_ids of the rows moved
+// (so the caller can notify each tenant's admin); the count is the array length.
 
 // trial → grace: trials whose 14-day window has ended but are still inside the
 // 2-day grace period (days 15-16).
 export async function graceExpiredTrials(
   gracePeriodMs: number,
-): Promise<number> {
+): Promise<string[]> {
   const now = Date.now();
   const graceFloor = new Date(now - gracePeriodMs).toISOString();
   const nowIso = new Date(now).toISOString();
@@ -198,16 +199,18 @@ export async function graceExpiredTrials(
     .eq("subscription_status", "trial")
     .lte("trial_ends_at", nowIso)
     .gt("trial_ends_at", graceFloor)
-    .select("id");
+    .select("tenant_id");
   if (error) throw error;
-  return (data as { id: string }[] | null)?.length ?? 0;
+  return (
+    (data as { tenant_id: string }[] | null)?.map((r) => r.tenant_id) ?? []
+  );
 }
 
 // trial/grace → paused: integrations past the grace window (day 17+).
 // `subscribed` is excluded by the status filter and never auto-paused.
 export async function pauseExpiredIntegrations(
   gracePeriodMs: number,
-): Promise<number> {
+): Promise<string[]> {
   const graceFloor = new Date(Date.now() - gracePeriodMs).toISOString();
 
   const { data, error } = await supabase
@@ -215,9 +218,24 @@ export async function pauseExpiredIntegrations(
     .update({ subscription_status: "paused" })
     .in("subscription_status", ["trial", "grace"])
     .lte("trial_ends_at", graceFloor)
-    .select("id");
+    .select("tenant_id");
   if (error) throw error;
-  return (data as { id: string }[] | null)?.length ?? 0;
+  return (
+    (data as { tenant_id: string }[] | null)?.map((r) => r.tenant_id) ?? []
+  );
+}
+
+// Admin phone numbers for a set of tenants, for lifecycle notifications.
+export async function getAdminPhonesForTenants(
+  tenantIds: string[],
+): Promise<{ id: string; admin_phone: string }[]> {
+  if (tenantIds.length === 0) return [];
+  const { data, error } = await supabase
+    .from("tenants")
+    .select("id, admin_phone")
+    .in("id", tenantIds);
+  if (error) throw error;
+  return (data as { id: string; admin_phone: string }[] | null) ?? [];
 }
 
 // ─── vendors (append-only) ─────────────────────────────────────────────────────
