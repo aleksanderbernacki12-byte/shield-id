@@ -22,7 +22,12 @@ vi.mock("../src/services/fortnox/subscription-lifecycle", () => ({
   processSubscriptionLifecycle: vi.fn(),
 }));
 vi.mock("../src/lib/config", () => ({
-  config: { cronSecret: CRON_SECRET },
+  // supabase stub: internal.ts imports queries → db client, which builds a
+  // Supabase client at import time from config.supabase.
+  config: {
+    cronSecret: CRON_SECRET,
+    supabase: { url: "http://localhost", serviceRoleKey: "x", anonKey: "x" },
+  },
 }));
 
 const pending = vi.mocked(processPendingScans);

@@ -12,6 +12,7 @@ import type {
   BankAccountType,
   TrustLevel,
   SubscriptionTier,
+  SubscriptionStatus,
 } from "../types";
 
 // ─── tenants ──────────────────────────────────────────────────────────────────
@@ -236,6 +237,24 @@ export async function getAdminPhonesForTenants(
     .in("id", tenantIds);
   if (error) throw error;
   return (data as { id: string; admin_phone: string }[] | null) ?? [];
+}
+
+// Sets a tenant's subscription status (e.g. → 'subscribed' on activation, which
+// resumes processing since the webhook only blocks 'paused'). Returns the number
+// of rows updated so the caller can distinguish a missing integration (0).
+export async function setSubscriptionStatus(
+  tenantId: string,
+  platform: string,
+  status: SubscriptionStatus,
+): Promise<number> {
+  const { data, error } = await supabase
+    .from("platform_integrations")
+    .update({ subscription_status: status })
+    .eq("tenant_id", tenantId)
+    .eq("platform", platform)
+    .select("id");
+  if (error) throw error;
+  return (data as { id: string }[] | null)?.length ?? 0;
 }
 
 // ─── vendors (append-only) ─────────────────────────────────────────────────────
