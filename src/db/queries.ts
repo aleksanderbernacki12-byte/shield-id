@@ -279,14 +279,16 @@ export async function linkStripeSubscription(
   return (data as { id: string }[] | null)?.length ?? 0;
 }
 
-// Stripe subscription ended / payment failed: pause the integration matched by
-// its stored Stripe subscription id. Returns rows updated (0 = no match).
-export async function pauseByStripeSubscription(
+// Sets subscription status on the integration matched by its stored Stripe
+// subscription id — used by later Stripe events that carry only the subscription
+// id (paid → subscribed, deleted/payment_failed → paused). Returns rows updated.
+export async function setStatusByStripeSubscription(
   subscriptionId: string,
+  status: SubscriptionStatus,
 ): Promise<number> {
   const { data, error } = await supabase
     .from("platform_integrations")
-    .update({ subscription_status: "paused" })
+    .update({ subscription_status: status })
     .eq("stripe_subscription_id", subscriptionId)
     .select("id");
   if (error) throw error;

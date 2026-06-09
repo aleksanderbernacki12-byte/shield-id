@@ -52,6 +52,17 @@ describe("GET /internal/cron/retry-scans", () => {
     expect(pending).toHaveBeenCalledTimes(1);
   });
 
+  it("accepts the secret via Authorization: Bearer (what pg_cron sends)", async () => {
+    pending.mockResolvedValue(0);
+
+    const res = await request(app)
+      .get("/internal/cron/retry-scans")
+      .set("authorization", `Bearer ${CRON_SECRET}`);
+
+    expect(res.status).toBe(200);
+    expect(pending).toHaveBeenCalledTimes(1);
+  });
+
   it("returns 401 and skips the job on a wrong secret", async () => {
     const res = await request(app)
       .get("/internal/cron/retry-scans")

@@ -12,7 +12,7 @@ import Stripe from "stripe";
 import { stripeWebhookRouter } from "../src/routes/stripe-webhook";
 import {
   linkStripeSubscription,
-  pauseByStripeSubscription,
+  setStatusByStripeSubscription,
 } from "../src/db/queries";
 
 const { WEBHOOK_SECRET } = vi.hoisted(() => ({
@@ -21,14 +21,14 @@ const { WEBHOOK_SECRET } = vi.hoisted(() => ({
 
 vi.mock("../src/db/queries", () => ({
   linkStripeSubscription: vi.fn(),
-  pauseByStripeSubscription: vi.fn(),
+  setStatusByStripeSubscription: vi.fn(),
 }));
 vi.mock("../src/lib/config", () => ({
   config: { stripe: { secretKey: "sk_test_x", webhookSecret: WEBHOOK_SECRET } },
 }));
 
 const link = vi.mocked(linkStripeSubscription);
-const pause = vi.mocked(pauseByStripeSubscription);
+const setStatus = vi.mocked(setStatusByStripeSubscription);
 
 const stripe = new Stripe("sk_test_x");
 
@@ -59,7 +59,7 @@ function post(payload: string, signature: string) {
 beforeEach(() => {
   vi.clearAllMocks();
   link.mockResolvedValue(1);
-  pause.mockResolvedValue(1);
+  setStatus.mockResolvedValue(1);
 });
 
 describe("POST /webhooks/stripe", () => {
@@ -79,7 +79,20 @@ describe("POST /webhooks/stripe", () => {
       subscriptionId: "sub_123",
       customerId: "cus_123",
     });
-    expect(pause).not.toHaveBeenCalled();
+    expect(setStatus).not.toHaveBeenCalled();
+  });
+
+  it("invoice.paid → re-subscribes by the invoice's subscription id", async () => {
+    const payload = eventBody("invoice.paid", {
+      id: "in_2",
+      subscription: "sub_789",
+    });
+
+    const res = await post(payload, sign(payload));
+
+    expect(res.status).toBe(200);
+    expect(setStatus).toHaveBeenCalledWith("sub_789", "subscribed");
+    expect(link).not.toHaveBeenCalled();
   });
 
   it("customer.subscription.deleted → pauses the matched integration", async () => {
@@ -91,7 +104,7 @@ describe("POST /webhooks/stripe", () => {
     const res = await post(payload, sign(payload));
 
     expect(res.status).toBe(200);
-    expect(pause).toHaveBeenCalledWith("sub_123");
+    expect(setStatus).toHaveBeenCalledWith("sub_123", "paused");
     expect(link).not.toHaveBeenCalled();
   });
 
@@ -104,7 +117,7 @@ describe("POST /webhooks/stripe", () => {
     const res = await post(payload, sign(payload));
 
     expect(res.status).toBe(200);
-    expect(pause).toHaveBeenCalledWith("sub_456");
+    expect(setStatus).toHaveBeenCalledWith("sub_456", "paused");
   });
 
   it("rejects a forged signature with 400 and touches nothing", async () => {
@@ -116,7 +129,7 @@ describe("POST /webhooks/stripe", () => {
 
     expect(res.status).toBe(400);
     expect(link).not.toHaveBeenCalled();
-    expect(pause).not.toHaveBeenCalled();
+    expect(setStatus).not.toHaveBeenCalled();
   });
 
   it("rejects a signature made with the wrong secret with 400", async () => {
@@ -125,7 +138,7 @@ describe("POST /webhooks/stripe", () => {
     const res = await post(payload, sign(payload, "whsec_wrong"));
 
     expect(res.status).toBe(400);
-    expect(pause).not.toHaveBeenCalled();
+    expect(setStatus).not.toHaveBeenCalled();
   });
 
   it("acknowledges checkout without client_reference_id but does nothing", async () => {
@@ -147,6 +160,6 @@ describe("POST /webhooks/stripe", () => {
 
     expect(res.status).toBe(200);
     expect(link).not.toHaveBeenCalled();
-    expect(pause).not.toHaveBeenCalled();
+    expect(setStatus).not.toHaveBeenCalled();
   });
 });

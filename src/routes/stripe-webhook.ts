@@ -4,7 +4,7 @@ import { config } from "../lib/config";
 import { logger } from "../lib/logger";
 import {
   linkStripeSubscription,
-  pauseByStripeSubscription,
+  setStatusByStripeSubscription,
 } from "../db/queries";
 
 export const stripeWebhookRouter = Router();
@@ -96,6 +96,34 @@ stripeWebhookRouter.post("/", async (req, res) => {
         break;
       }
 
+      // A successful recurring payment keeps (or restores) the subscription —
+      // resolve by the stored subscription id and mark subscribed, mirroring
+      // checkout.session.completed. This un-pauses a tenant whose earlier payment
+      // failed once the retry finally succeeds.
+      case "invoice.paid": {
+        const subscriptionId = subscriptionIdFromEvent(event);
+        if (!subscriptionId) {
+          logger.warn(
+            { eventId: event.id, type: event.type },
+            "Stripe invoice.paid without a subscription id",
+          );
+          break;
+        }
+        const updated = await setStatusByStripeSubscription(
+          subscriptionId,
+          "subscribed",
+        );
+        if (updated === 0) {
+          logger.warn(
+            { subscriptionId },
+            "Stripe invoice.paid: no integration matched subscription",
+          );
+        } else {
+          logger.info({ subscriptionId }, "Stripe invoice paid → subscribed");
+        }
+        break;
+      }
+
       case "customer.subscription.deleted":
       case "invoice.payment_failed": {
         const subscriptionId = subscriptionIdFromEvent(event);
@@ -106,7 +134,10 @@ stripeWebhookRouter.post("/", async (req, res) => {
           );
           break;
         }
-        const updated = await pauseByStripeSubscription(subscriptionId);
+        const updated = await setStatusByStripeSubscription(
+          subscriptionId,
+          "paused",
+        );
         if (updated === 0) {
           logger.warn(
             { subscriptionId, type: event.type },

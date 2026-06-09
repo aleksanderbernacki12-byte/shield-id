@@ -11,13 +11,18 @@ export const internalRouter = Router();
 
 const FORTNOX_PLATFORM = "fortnox";
 
-// Gate for internal cron endpoints: the caller must present x-cron-secret
-// matching CRON_SECRET. Fails closed — an unset secret rejects everything so a
-// misconfigured deploy can't leave the endpoint open.
+// Gate for internal cron endpoints: the caller must present CRON_SECRET, either
+// as the x-cron-secret header or as Authorization: Bearer <secret> (the latter is
+// what the Supabase pg_cron/pg_net jobs send). Fails closed — an unset secret
+// rejects everything so a misconfigured deploy can't leave the endpoint open.
 const requireCronSecret: RequestHandler = (req, res, next) => {
-  const provided = req.header("x-cron-secret");
+  const authHeader = req.header("authorization");
+  const bearer = authHeader?.startsWith("Bearer ")
+    ? authHeader.slice("Bearer ".length)
+    : undefined;
+  const provided = req.header("x-cron-secret") ?? bearer;
   if (!config.cronSecret || provided !== config.cronSecret) {
-    logger.warn("Rejected internal cron call: invalid x-cron-secret");
+    logger.warn("Rejected internal cron call: invalid cron secret");
     return res.status(401).json({ error: "unauthorized" });
   }
   next();
