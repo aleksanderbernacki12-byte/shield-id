@@ -3,6 +3,8 @@ node_modules/
 
 # Build output
 dist/
+# Intermediate Tailwind output (the committed artifact is src/routes/verify-styles.ts)
+src/styles/verify.output.css
 
 # Environment & secrets
 .env

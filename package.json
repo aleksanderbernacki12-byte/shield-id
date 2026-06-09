@@ -4,7 +4,8 @@
   "private": true,
   "scripts": {
     "dev": "ts-node-dev --respawn --transpile-only src/index.ts",
-    "build": "tsc",
+    "build:verify-styles": "node scripts/build-verify-styles.mjs",
+    "build": "npm run build:verify-styles && tsc",
     "format": "prettier --write \"src/**/*.ts\"",
     "test": "vitest"
   },
@@ -24,6 +25,7 @@
     "@types/supertest": "^7.2.0",
     "prettier": "^3.0.0",
     "supertest": "^7.2.2",
+    "tailwindcss": "^3.4.19",
     "ts-node-dev": "^2.0.0",
     "typescript": "^5.0.0",
     "vitest": "^4.1.8"

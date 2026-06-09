@@ -4,6 +4,7 @@ import { logger } from "../lib/logger";
 import { hashToken, isExpired } from "../lib/magic-link";
 import { adaptFortnoxInvoice } from "../adapters/fortnox";
 import { getFortnoxClient } from "../services/fortnox";
+import { VERIFY_CSS } from "./verify-styles";
 import {
   consumeMagicLink,
   findAuditByMagicLinkHash,
@@ -157,8 +158,10 @@ function riskTheme(level: InvoiceAuditRow["risk_level"]): RiskTheme {
   };
 }
 
-// Official Tailwind CDN + Inter (Tailwind's default sans is kept as the fallback
-// stack). A tiny inline <style> only sets the font so there is no FOUC.
+// Self-contained: the purged + minified Tailwind build is inlined (no external
+// CDN/script), so there is no FOUC and a strict Content-Security-Policy can drop
+// external script/style sources. Regenerate VERIFY_CSS via `npm run
+// build:verify-styles`. font-sans uses Tailwind's system stack.
 function htmlPage(title: string, body: string): string {
   return `<!doctype html>
 <html lang="sv">
@@ -166,12 +169,9 @@ function htmlPage(title: string, body: string): string {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escapeHtml(title)} — Shield-ID</title>
-<script src="https://cdn.tailwindcss.com"></script>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-<style>body{font-family:'Inter',ui-sans-serif,system-ui,-apple-system,'Segoe UI',sans-serif}</style>
+<style>${VERIFY_CSS}</style>
 </head>
-<body class="min-h-screen bg-slate-100 text-slate-900 antialiased">
+<body class="min-h-screen bg-slate-100 text-slate-900 antialiased font-sans">
 ${body}
 </body>
 </html>`;

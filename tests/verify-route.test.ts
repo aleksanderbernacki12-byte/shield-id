@@ -102,12 +102,16 @@ describe("GET /verify (idempotent view)", () => {
     expect(res.text).toContain('onsubmit="setTimeout');
   });
 
-  it("loads Tailwind via the official CDN and uses the centered card layout", async () => {
+  it("inlines a built Tailwind stylesheet — no external CDN/script — with the card layout", async () => {
     db.findAuditByMagicLinkHash.mockResolvedValue(makeAudit());
 
     const res = await request(app).get("/verify?token=abc");
 
-    expect(res.text).toContain("https://cdn.tailwindcss.com");
+    expect(res.text).toContain("<style>");
+    expect(res.text).not.toContain("cdn.tailwindcss.com");
+    expect(res.text).not.toContain("<script");
+    // The built CSS is inlined and the centered card class is in the markup.
+    expect(res.text).toContain(".max-w-md");
     expect(res.text).toContain("max-w-md mx-auto");
   });
 
