@@ -30,10 +30,22 @@ const setStatus = vi.mocked(setSubscriptionStatus);
 const app = express();
 app.use("/internal", internalRouter);
 
-function activate(body: unknown, secret: string | null = CRON_SECRET) {
-  const req = request(app).post("/internal/subscriptions/activate");
+function post(
+  path: string,
+  body: unknown,
+  secret: string | null = CRON_SECRET,
+) {
+  const req = request(app).post(path);
   if (secret !== null) req.set("x-cron-secret", secret);
   return req.send(body as object);
+}
+
+function activate(body: unknown, secret: string | null = CRON_SECRET) {
+  return post("/internal/subscriptions/activate", body, secret);
+}
+
+function deactivate(body: unknown, secret: string | null = CRON_SECRET) {
+  return post("/internal/subscriptions/deactivate", body, secret);
 }
 
 beforeEach(() => {
@@ -89,5 +101,36 @@ describe("POST /internal/subscriptions/activate", () => {
     const res = await activate({ tenantId: "tenant-1" });
 
     expect(res.status).toBe(500);
+  });
+});
+
+describe("POST /internal/subscriptions/deactivate", () => {
+  // Shares setStatusHandler with activate; only the target status differs, so
+  // the validation/404/500 paths are covered above — assert the distinct bits.
+  it("pauses the tenant and returns 200 on a valid secret + tenantId", async () => {
+    const res = await deactivate({ tenantId: "tenant-1" });
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({
+      status: "ok",
+      tenantId: "tenant-1",
+      subscriptionStatus: "paused",
+    });
+    expect(setStatus).toHaveBeenCalledWith("tenant-1", "fortnox", "paused");
+  });
+
+  it("returns 404 when the tenant has no integration", async () => {
+    setStatus.mockResolvedValue(0);
+
+    const res = await deactivate({ tenantId: "ghost" });
+
+    expect(res.status).toBe(404);
+  });
+
+  it("returns 401 on a wrong secret", async () => {
+    const res = await deactivate({ tenantId: "tenant-1" }, "nope");
+
+    expect(res.status).toBe(401);
+    expect(setStatus).not.toHaveBeenCalled();
   });
 });

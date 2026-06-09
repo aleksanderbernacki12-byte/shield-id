@@ -5,6 +5,7 @@ import { logger } from "../lib/logger";
 import { setSubscriptionStatus } from "../db/queries";
 import { processPendingScans } from "../services/fortnox/retry-scan";
 import { processSubscriptionLifecycle } from "../services/fortnox/subscription-lifecycle";
+import type { SubscriptionStatus } from "../types";
 
 export const internalRouter = Router();
 
@@ -53,15 +54,12 @@ internalRouter.get(
   },
 );
 
-// Activates a tenant's subscription (→ 'subscribed'), lifting a paused state and
-// resuming webhook processing. This is the mechanism a billing webhook/admin
-// action calls once payment is confirmed — the payment integration itself is
-// out of scope here.
-internalRouter.post(
-  "/subscriptions/activate",
-  requireCronSecret,
-  express.json(),
-  async (req, res) => {
+// Sets a tenant's subscription to a fixed target status from a billing webhook
+// or admin action. activate (→ 'subscribed') lifts a paused tenant and resumes
+// processing; deactivate (→ 'paused') stops processing on a billing lapse. The
+// payment integration that calls these is out of scope here.
+function setStatusHandler(target: SubscriptionStatus): RequestHandler {
+  return async (req, res) => {
     try {
       const tenantId = (req.body as { tenantId?: unknown }).tenantId;
       if (typeof tenantId !== "string" || tenantId.length === 0) {
@@ -71,19 +69,33 @@ internalRouter.post(
       const updated = await setSubscriptionStatus(
         tenantId,
         FORTNOX_PLATFORM,
-        "subscribed",
+        target,
       );
       if (updated === 0) {
         return res.status(404).json({ error: "integration not found" });
       }
 
-      logger.info({ tenantId }, "Subscription activated");
+      logger.info({ tenantId, status: target }, "Subscription status changed");
       return res
         .status(200)
-        .json({ status: "ok", tenantId, subscriptionStatus: "subscribed" });
+        .json({ status: "ok", tenantId, subscriptionStatus: target });
     } catch (error) {
-      logger.error({ err: error }, "Subscription activation failed");
+      logger.error({ err: error }, "Subscription status change failed");
       return res.status(500).json({ error: "internal error" });
     }
-  },
+  };
+}
+
+internalRouter.post(
+  "/subscriptions/activate",
+  requireCronSecret,
+  express.json(),
+  setStatusHandler("subscribed"),
+);
+
+internalRouter.post(
+  "/subscriptions/deactivate",
+  requireCronSecret,
+  express.json(),
+  setStatusHandler("paused"),
 );
