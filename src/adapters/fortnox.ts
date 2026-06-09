@@ -1,0 +1,58 @@
+import type {
+  FortnoxSupplierInvoice,
+  FortnoxWebhookPayload,
+  UniversalInvoice,
+  UniversalInvoiceBankAccount,
+} from "../types";
+
+/** Strip spaces/dashes so account comparisons are stable across formatting. */
+function normalizeAccountNumber(value: string): string {
+  return value.replace(/[\s-]/g, "");
+}
+
+function resolveBankAccount(
+  inv: FortnoxSupplierInvoice,
+): UniversalInvoiceBankAccount {
+  if (inv.BG)
+    return { type: "bankgiro", number: normalizeAccountNumber(inv.BG) };
+  if (inv.PG)
+    return { type: "plusgiro", number: normalizeAccountNumber(inv.PG) };
+  if (inv.IBAN)
+    return { type: "iban", number: normalizeAccountNumber(inv.IBAN) };
+  if (inv.BankAccount)
+    return {
+      type: "bankaccount",
+      number: normalizeAccountNumber(inv.BankAccount),
+    };
+  // No payment target means we cannot risk-assess the destination — reject upstream.
+  throw new Error(`Fortnox invoice ${inv.GivenNumber} has no bank account`);
+}
+
+// Translates a raw Fortnox payload into the standardized UniversalInvoice the
+// core engine operates on. The engine must never see this raw shape (CLAUDE.md §4).
+export function adaptFortnoxInvoice(
+  payload: FortnoxWebhookPayload,
+  tenantId: string,
+): UniversalInvoice {
+  const inv = payload.supplierInvoice;
+  const hasPdfMetadata = Boolean(inv.PdfCreator || inv.PdfProducer);
+
+  return {
+    tenantId,
+    externalInvoiceId: inv.GivenNumber,
+    vendor: {
+      externalVendorId: inv.SupplierNumber,
+      name: inv.SupplierName,
+      orgNumber: inv.OrganisationNumber,
+    },
+    bankAccount: resolveBankAccount(inv),
+    amount: inv.Total,
+    currency: inv.Currency ?? "SEK",
+    invoiceDate: inv.InvoiceDate,
+    dueDate: inv.DueDate,
+    pdfMetadata: hasPdfMetadata
+      ? { creator: inv.PdfCreator, producer: inv.PdfProducer }
+      : undefined,
+    rawPayload: payload,
+  };
+}

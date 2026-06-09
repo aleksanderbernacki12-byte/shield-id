@@ -1,0 +1,593 @@
+import { supabase, UNIQUE_VIOLATION } from "./client";
+import { logger } from "../lib/logger";
+import { assignTier } from "../services/fortnox/tier";
+import type {
+  TenantRow,
+  PlatformIntegrationRow,
+  VendorRow,
+  VendorBankAccountRow,
+  VendorPdfFingerprintRow,
+  InvoiceAuditRow,
+  AuditStatus,
+  BankAccountType,
+  TrustLevel,
+  SubscriptionTier,
+} from "../types";
+
+// ─── tenants ──────────────────────────────────────────────────────────────────
+export async function findTenantByOrgNumber(
+  orgNumber: string,
+): Promise<TenantRow | null> {
+  const { data, error } = await supabase
+    .from("tenants")
+    .select("*")
+    .eq("org_number", orgNumber)
+    .maybeSingle();
+  if (error) throw error;
+  return (data as TenantRow | null) ?? null;
+}
+
+// ─── platform_integrations ─────────────────────────────────────────────────────
+export async function findIntegration(
+  tenantId: string,
+  platform: string,
+): Promise<PlatformIntegrationRow | null> {
+  const { data, error } = await supabase
+    .from("platform_integrations")
+    .select("*")
+    .eq("tenant_id", tenantId)
+    .eq("platform", platform)
+    .maybeSingle();
+  if (error) throw error;
+  return (data as PlatformIntegrationRow | null) ?? null;
+}
+
+export interface IntegrationTokens {
+  accessToken: string;
+  refreshToken: string;
+  tokenExpiresAt: string;
+}
+
+// Creates or updates a tenant's integration row at OAuth connect time. Upsert on
+// (tenant_id, platform) so re-connecting refreshes the stored tokens in place.
+export async function upsertIntegrationTokens(
+  tenantId: string,
+  platform: string,
+  tokens: IntegrationTokens,
+): Promise<void> {
+  const { error } = await supabase.from("platform_integrations").upsert(
+    {
+      tenant_id: tenantId,
+      platform,
+      access_token: tokens.accessToken,
+      refresh_token: tokens.refreshToken,
+      token_expires_at: tokens.tokenExpiresAt,
+    },
+    { onConflict: "tenant_id,platform" },
+  );
+  if (error) throw error;
+}
+
+// Persists rotated OAuth tokens after a refresh. Not append-only — tokens are
+// mutable credentials, not audit data (CLAUDE.md §8 covers the immutable tables).
+export async function updateIntegrationTokens(
+  tenantId: string,
+  platform: string,
+  tokens: IntegrationTokens,
+): Promise<void> {
+  const { error } = await supabase
+    .from("platform_integrations")
+    .update({
+      access_token: tokens.accessToken,
+      refresh_token: tokens.refreshToken,
+      token_expires_at: tokens.tokenExpiresAt,
+    })
+    .eq("tenant_id", tenantId)
+    .eq("platform", platform);
+  if (error) throw error;
+}
+
+export interface SubscriptionScanResult {
+  detectedVendorCount: number;
+  assignedTier: SubscriptionTier;
+  trialEndsAt: string;
+}
+
+// Persists the historical-scan outcome: detected unique-vendor count, assigned
+// pricing tier, and the (re)anchored 14-day trial end.
+export async function updateSubscriptionScan(
+  tenantId: string,
+  platform: string,
+  scan: SubscriptionScanResult,
+): Promise<void> {
+  const { error } = await supabase
+    .from("platform_integrations")
+    .update({
+      detected_vendor_count: scan.detectedVendorCount,
+      assigned_tier: scan.assignedTier,
+      trial_ends_at: scan.trialEndsAt,
+    })
+    .eq("tenant_id", tenantId)
+    .eq("platform", platform);
+  if (error) throw error;
+}
+
+// Integrations whose historical scan hasn't completed (no tier assigned) and
+// still have retry budget — a background job re-runs the scan for these.
+export async function getPendingHistoricalScans(): Promise<string[]> {
+  const { data, error } = await supabase
+    .from("platform_integrations")
+    .select("tenant_id")
+    .is("assigned_tier", null)
+    .eq("subscription_status", "trial")
+    .lt("scan_retry_count", 3);
+  if (error) throw error;
+  return ((data as { tenant_id: string }[] | null) ?? []).map(
+    (row) => row.tenant_id,
+  );
+}
+
+// Bumps the retry counter after a failed/incomplete scan so a flaky integration
+// eventually stops being retried (the cap is enforced in getPendingHistoricalScans).
+export async function incrementScanRetry(tenantId: string): Promise<void> {
+  const { data: existing, error: selectError } = await supabase
+    .from("platform_integrations")
+    .select("id, scan_retry_count")
+    .eq("tenant_id", tenantId)
+    .maybeSingle();
+  if (selectError) throw selectError;
+  if (!existing) return;
+
+  const { error } = await supabase
+    .from("platform_integrations")
+    .update({
+      scan_retry_count:
+        (existing as { scan_retry_count: number }).scan_retry_count + 1,
+    })
+    .eq("id", (existing as { id: string }).id);
+  if (error) throw error;
+}
+
+// Bumps detected_vendor_count by one (a genuinely-new supplier appeared on a
+// live invoice) and re-evaluates assigned_tier. Read-then-write, like
+// incrementScanRetry — concurrent new-vendor webhooks for the same tenant can
+// race and under-count, which is acceptable for a trial-window estimate.
+// Deliberately NOT updateSubscriptionScan, which would re-anchor trial_ends_at.
+export async function bumpDetectedVendorCount(
+  tenantId: string,
+  platform: string,
+): Promise<void> {
+  const { data: existing, error: selectError } = await supabase
+    .from("platform_integrations")
+    .select("id, detected_vendor_count")
+    .eq("tenant_id", tenantId)
+    .eq("platform", platform)
+    .maybeSingle();
+  if (selectError) throw selectError;
+  if (!existing) return;
+
+  const nextCount =
+    (existing as { detected_vendor_count: number }).detected_vendor_count + 1;
+
+  const { error } = await supabase
+    .from("platform_integrations")
+    .update({
+      detected_vendor_count: nextCount,
+      assigned_tier: assignTier(nextCount),
+    })
+    .eq("id", (existing as { id: string }).id);
+  if (error) throw error;
+}
+
+// ─── subscription lifecycle sweeps (cross-tenant maintenance) ───────────────────
+// Both are single bulk UPDATEs whose WHERE clause is the guard, so they are
+// race-free (no read-then-write). They return the number of rows moved.
+
+// trial → grace: trials whose 14-day window has ended but are still inside the
+// 2-day grace period (days 15-16).
+export async function graceExpiredTrials(
+  gracePeriodMs: number,
+): Promise<number> {
+  const now = Date.now();
+  const graceFloor = new Date(now - gracePeriodMs).toISOString();
+  const nowIso = new Date(now).toISOString();
+
+  const { data, error } = await supabase
+    .from("platform_integrations")
+    .update({ subscription_status: "grace" })
+    .eq("subscription_status", "trial")
+    .lte("trial_ends_at", nowIso)
+    .gt("trial_ends_at", graceFloor)
+    .select("id");
+  if (error) throw error;
+  return (data as { id: string }[] | null)?.length ?? 0;
+}
+
+// trial/grace → paused: integrations past the grace window (day 17+).
+// `subscribed` is excluded by the status filter and never auto-paused.
+export async function pauseExpiredIntegrations(
+  gracePeriodMs: number,
+): Promise<number> {
+  const graceFloor = new Date(Date.now() - gracePeriodMs).toISOString();
+
+  const { data, error } = await supabase
+    .from("platform_integrations")
+    .update({ subscription_status: "paused" })
+    .in("subscription_status", ["trial", "grace"])
+    .lte("trial_ends_at", graceFloor)
+    .select("id");
+  if (error) throw error;
+  return (data as { id: string }[] | null)?.length ?? 0;
+}
+
+// ─── vendors (append-only) ─────────────────────────────────────────────────────
+export async function findVendor(
+  tenantId: string,
+  externalVendorId: string,
+): Promise<VendorRow | null> {
+  const { data, error } = await supabase
+    .from("vendors")
+    .select("*")
+    .eq("tenant_id", tenantId)
+    .eq("external_vendor_id", externalVendorId)
+    .maybeSingle();
+  if (error) throw error;
+  return (data as VendorRow | null) ?? null;
+}
+
+export interface UpsertVendorInput {
+  tenantId: string;
+  externalVendorId: string;
+  name: string;
+  orgNumber?: string;
+}
+
+/**
+ * Returns the existing vendor or inserts a new one (never deletes). `created`
+ * signals whether a brand-new vendor row was inserted (used to bump the tenant's
+ * detected vendor count exactly once per genuinely-new supplier).
+ */
+export async function upsertVendor(
+  input: UpsertVendorInput,
+): Promise<{ vendor: VendorRow; created: boolean }> {
+  const existing = await findVendor(input.tenantId, input.externalVendorId);
+  if (existing) return { vendor: existing, created: false };
+
+  const { data, error } = await supabase
+    .from("vendors")
+    .insert({
+      tenant_id: input.tenantId,
+      external_vendor_id: input.externalVendorId,
+      name: input.name,
+      org_number: input.orgNumber ?? null,
+    })
+    .select()
+    .single();
+
+  if (error) {
+    // Lost an insert race — the row now exists, re-read it (not newly created).
+    if (error.code === UNIQUE_VIOLATION) {
+      const raced = await findVendor(input.tenantId, input.externalVendorId);
+      if (raced) return { vendor: raced, created: false };
+    }
+    throw error;
+  }
+  return { vendor: data as VendorRow, created: true };
+}
+
+// ─── vendor_bank_accounts (append-only) ────────────────────────────────────────
+export async function listBankAccounts(
+  tenantId: string,
+  vendorId: string,
+): Promise<VendorBankAccountRow[]> {
+  const { data, error } = await supabase
+    .from("vendor_bank_accounts")
+    .select("*")
+    .eq("tenant_id", tenantId)
+    .eq("vendor_id", vendorId);
+  if (error) throw error;
+  return (data as VendorBankAccountRow[] | null) ?? [];
+}
+
+export interface RecordBankAccountInput {
+  tenantId: string;
+  vendorId: string;
+  accountType: BankAccountType;
+  accountNumber: string;
+  trustLevel?: TrustLevel;
+}
+
+/** Inserts a newly-seen account, or bumps use_count/last_seen on a known one. */
+export async function recordBankAccount(
+  input: RecordBankAccountInput,
+): Promise<void> {
+  const { data: existing, error: selectError } = await supabase
+    .from("vendor_bank_accounts")
+    .select("id, use_count")
+    .eq("vendor_id", input.vendorId)
+    .eq("account_type", input.accountType)
+    .eq("account_number", input.accountNumber)
+    .maybeSingle();
+  if (selectError) throw selectError;
+
+  if (existing) {
+    const { error } = await supabase
+      .from("vendor_bank_accounts")
+      .update({
+        use_count: (existing as { use_count: number }).use_count + 1,
+        last_seen_at: new Date().toISOString(),
+      })
+      .eq("id", (existing as { id: string }).id);
+    if (error) throw error;
+    return;
+  }
+
+  const { error } = await supabase.from("vendor_bank_accounts").insert({
+    tenant_id: input.tenantId,
+    vendor_id: input.vendorId,
+    account_type: input.accountType,
+    account_number: input.accountNumber,
+    trust_level: input.trustLevel ?? "trusted",
+  });
+  if (error && error.code !== UNIQUE_VIOLATION) throw error;
+}
+
+export async function setBankAccountTrust(
+  vendorId: string,
+  accountType: string,
+  accountNumber: string,
+  trustLevel: TrustLevel,
+): Promise<void> {
+  const { error } = await supabase
+    .from("vendor_bank_accounts")
+    .update({ trust_level: trustLevel })
+    .eq("vendor_id", vendorId)
+    .eq("account_type", accountType)
+    .eq("account_number", accountNumber);
+  if (error) throw error;
+}
+
+// ─── vendor_pdf_fingerprints ───────────────────────────────────────────────────
+export async function listPdfFingerprints(
+  tenantId: string,
+  vendorId: string,
+): Promise<VendorPdfFingerprintRow[]> {
+  const { data, error } = await supabase
+    .from("vendor_pdf_fingerprints")
+    .select("*")
+    .eq("tenant_id", tenantId)
+    .eq("vendor_id", vendorId);
+  if (error) throw error;
+  return (data as VendorPdfFingerprintRow[] | null) ?? [];
+}
+
+export interface RecordPdfFingerprintInput {
+  tenantId: string;
+  vendorId: string;
+  creator?: string;
+  producer?: string;
+  layoutHash?: string;
+}
+
+export async function recordPdfFingerprint(
+  input: RecordPdfFingerprintInput,
+): Promise<void> {
+  const creator = input.creator ?? null;
+  const producer = input.producer ?? null;
+  const layoutHash = input.layoutHash ?? null;
+  if (creator === null && producer === null && layoutHash === null) return;
+
+  const { data: existing, error: selectError } = await supabase
+    .from("vendor_pdf_fingerprints")
+    .select("id, use_count")
+    .eq("vendor_id", input.vendorId)
+    .eq("creator", creator)
+    .eq("producer", producer)
+    .maybeSingle();
+  if (selectError) throw selectError;
+
+  if (existing) {
+    const { error } = await supabase
+      .from("vendor_pdf_fingerprints")
+      .update({
+        // Backfill the hash on rows first seen before layout fingerprinting,
+        // but never clobber a known hash when this run had no PDF text.
+        ...(layoutHash !== null ? { layout_hash: layoutHash } : {}),
+        use_count: (existing as { use_count: number }).use_count + 1,
+        last_seen_at: new Date().toISOString(),
+      })
+      .eq("id", (existing as { id: string }).id);
+    if (error) throw error;
+    return;
+  }
+
+  const { error } = await supabase.from("vendor_pdf_fingerprints").insert({
+    tenant_id: input.tenantId,
+    vendor_id: input.vendorId,
+    creator,
+    producer,
+    layout_hash: layoutHash,
+  });
+  if (error && error.code !== UNIQUE_VIOLATION) throw error;
+}
+
+export interface LayoutHashMatch {
+  /** A prior invoice with this layout was BLOCKED — template re-use after a block. */
+  blockedBefore: boolean;
+  /** This layout already appears on an invoice from a different vendor (same tenant). */
+  reusedByOtherVendor: boolean;
+}
+
+/**
+ * Template-abuse lookup against the invoice-level audit trail. Organised fraud
+ * reuses the same invoice template under fresh company names — the `layout_hash`
+ * collides even when vendor name, amounts and metadata change.
+ *
+ * Reads `invoice_audits` directly (the layout hash now lives on each audit row),
+ * which gives invoice-level precision: a BLOCKED status is attached to the exact
+ * invoice that carried the layout, not inferred via the vendor.
+ *
+ * The current invoice's audit is inserted AFTER analysis, so it never matches
+ * itself here.
+ */
+export async function findLayoutHashHistory(
+  tenantId: string,
+  layoutHash: string,
+  currentVendorId: string,
+): Promise<LayoutHashMatch> {
+  const { data, error } = await supabase
+    .from("invoice_audits")
+    .select("vendor_id, status")
+    .eq("tenant_id", tenantId)
+    .eq("layout_hash", layoutHash);
+  if (error) throw error;
+
+  const rows =
+    (data as { vendor_id: string | null; status: string }[] | null) ?? [];
+
+  return {
+    // Status is stored lowercase per the invoice_audits CHECK constraint.
+    blockedBefore: rows.some((row) => row.status === "blocked"),
+    reusedByOtherVendor: rows.some((row) => row.vendor_id !== currentVendorId),
+  };
+}
+
+// ─── invoice_audits (append-only) ──────────────────────────────────────────────
+export async function historicalAverageAmount(
+  tenantId: string,
+  vendorId: string,
+): Promise<number | null> {
+  const { data, error } = await supabase
+    .from("invoice_audits")
+    .select("amount")
+    .eq("tenant_id", tenantId)
+    .eq("vendor_id", vendorId)
+    .not("amount", "is", null);
+  if (error) throw error;
+
+  const amounts = ((data as { amount: number | string }[] | null) ?? [])
+    .map((row) => Number(row.amount))
+    .filter((value) => Number.isFinite(value));
+  if (amounts.length === 0) return null;
+  return amounts.reduce((sum, value) => sum + value, 0) / amounts.length;
+}
+
+export async function findInvoiceAudit(
+  tenantId: string,
+  externalInvoiceId: string,
+): Promise<InvoiceAuditRow | null> {
+  const { data, error } = await supabase
+    .from("invoice_audits")
+    .select("*")
+    .eq("tenant_id", tenantId)
+    .eq("external_invoice_id", externalInvoiceId)
+    .maybeSingle();
+  if (error) throw error;
+  return (data as InvoiceAuditRow | null) ?? null;
+}
+
+export interface InsertInvoiceAuditInput {
+  tenantId: string;
+  vendorId: string | null;
+  externalInvoiceId: string;
+  riskLevel: InvoiceAuditRow["risk_level"];
+  aiRiskScore: number | null;
+  aiReasoning: string | null;
+  amount: number | null;
+  currency: string | null;
+  layoutHash: string | null;
+  rawPayload: unknown;
+}
+
+/**
+ * Inserts the audit. The UNIQUE (tenant_id, external_invoice_id) constraint is
+ * the race-safe idempotency backstop: a concurrent duplicate loses here and is
+ * reported via `duplicate: true` so the caller can skip all side effects.
+ */
+export async function insertInvoiceAudit(
+  input: InsertInvoiceAuditInput,
+): Promise<{ audit: InvoiceAuditRow | null; duplicate: boolean }> {
+  const { data, error } = await supabase
+    .from("invoice_audits")
+    .insert({
+      tenant_id: input.tenantId,
+      vendor_id: input.vendorId,
+      external_invoice_id: input.externalInvoiceId,
+      risk_level: input.riskLevel,
+      ai_risk_score: input.aiRiskScore,
+      ai_reasoning: input.aiReasoning,
+      amount: input.amount,
+      currency: input.currency,
+      layout_hash: input.layoutHash,
+      raw_payload: input.rawPayload,
+    })
+    .select()
+    .single();
+
+  if (error) {
+    if (error.code === UNIQUE_VIOLATION) {
+      logger.info(
+        {
+          tenantId: input.tenantId,
+          externalInvoiceId: input.externalInvoiceId,
+        },
+        "Duplicate invoice audit blocked by unique constraint",
+      );
+      return { audit: null, duplicate: true };
+    }
+    throw error;
+  }
+  return { audit: data as InvoiceAuditRow, duplicate: false };
+}
+
+export async function updateInvoiceAuditStatus(
+  id: string,
+  status: AuditStatus,
+): Promise<void> {
+  const { error } = await supabase
+    .from("invoice_audits")
+    .update({ status })
+    .eq("id", id);
+  if (error) throw error;
+}
+
+// ─── magic links (stored on invoice_audits) ────────────────────────────────────
+export async function setMagicLink(
+  auditId: string,
+  tokenHash: string,
+  expiresAt: Date,
+): Promise<void> {
+  const { error } = await supabase
+    .from("invoice_audits")
+    .update({
+      magic_link_token: tokenHash,
+      magic_link_expires_at: expiresAt.toISOString(),
+      magic_link_used_at: null,
+    })
+    .eq("id", auditId);
+  if (error) throw error;
+}
+
+export async function findAuditByMagicLinkHash(
+  tokenHash: string,
+): Promise<InvoiceAuditRow | null> {
+  const { data, error } = await supabase
+    .from("invoice_audits")
+    .select("*")
+    .eq("magic_link_token", tokenHash)
+    .maybeSingle();
+  if (error) throw error;
+  return (data as InvoiceAuditRow | null) ?? null;
+}
+
+/** Atomically claims the single-use token; returns false if already consumed. */
+export async function consumeMagicLink(auditId: string): Promise<boolean> {
+  const { data, error } = await supabase
+    .from("invoice_audits")
+    .update({ magic_link_used_at: new Date().toISOString() })
+    .eq("id", auditId)
+    .is("magic_link_used_at", null)
+    .select("id");
+  if (error) throw error;
+  return ((data as unknown[] | null) ?? []).length > 0;
+}

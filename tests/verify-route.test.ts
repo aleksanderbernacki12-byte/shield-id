@@ -1,0 +1,240 @@
+/**
+ * Verify-route state machine: PRG redirect, status-driven GET rendering, the
+ * single-use action guard, and the self-contained (no external CDN) page.
+ *
+ * DB queries and the Fortnox client are mocked; the real Express router,
+ * adapter, and HTML templates run unmodified.
+ */
+
+import { describe, it, expect, beforeEach, vi } from "vitest";
+import express from "express";
+import request from "supertest";
+import { verifyRouter } from "../src/routes/verify";
+import type { FortnoxWebhookPayload, InvoiceAuditRow } from "../src/types";
+
+const db = vi.hoisted(() => ({
+  findAuditByMagicLinkHash: vi.fn(),
+  consumeMagicLink: vi.fn(),
+  updateInvoiceAuditStatus: vi.fn(),
+  setBankAccountTrust: vi.fn(),
+}));
+
+const fortnox = vi.hoisted(() => ({
+  getInvoice: vi.fn(),
+  setInvoiceStatus: vi.fn(),
+  addInvoiceComment: vi.fn(),
+  getInvoicePdf: vi.fn(),
+}));
+
+vi.mock("../src/db/queries", () => db);
+vi.mock("../src/services/fortnox", () => ({ getFortnoxClient: () => fortnox }));
+vi.mock("../src/lib/config", () => ({
+  config: {
+    nodeEnv: "test",
+    port: 3000,
+    baseUrl: "http://localhost:3000",
+    useRealApis: false,
+    supabase: { url: "x", serviceRoleKey: "x", anonKey: "x" },
+    openai: { apiKey: "", model: "gpt-4o" },
+    twilio: { accountSid: "", authToken: "", fromNumber: "" },
+    fortnox: { clientSecret: "", webhookSecret: "secret" },
+    magicLinkSecret: "test-magic-secret",
+  },
+}));
+
+const RAW_PAYLOAD: FortnoxWebhookPayload = {
+  tenantOrgNumber: "5566778800",
+  supplierInvoice: {
+    GivenNumber: "INV-555",
+    SupplierNumber: "V-001",
+    SupplierName: "Legit Leverantör AB",
+    OrganisationNumber: "556000-0000",
+    Total: 12500,
+    Currency: "SEK",
+    BG: "123-4567",
+  },
+};
+
+function makeAudit(over: Partial<InvoiceAuditRow> = {}): InvoiceAuditRow {
+  return {
+    id: "audit-1",
+    tenant_id: "tenant-1",
+    vendor_id: "vendor-1",
+    external_invoice_id: "INV-555",
+    risk_level: "RED",
+    ai_risk_score: 0.92,
+    ai_reasoning: "Bankgiro changed and does not match vendor history.",
+    status: "pending",
+    magic_link_token: "hash",
+    magic_link_expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+    magic_link_used_at: null,
+    amount: 12500,
+    currency: "SEK",
+    layout_hash: null,
+    raw_payload: RAW_PAYLOAD,
+    created_at: new Date().toISOString(),
+    ...over,
+  };
+}
+
+const app = express();
+app.use("/verify", express.urlencoded({ extended: false }), verifyRouter);
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  fortnox.getInvoice.mockResolvedValue({
+    externalInvoiceId: "INV-555",
+    status: "Ej klar",
+  });
+  db.consumeMagicLink.mockResolvedValue(true);
+});
+
+describe("GET /verify (idempotent view)", () => {
+  it("renders the decision form for a pending, still-soft-locked invoice", async () => {
+    db.findAuditByMagicLinkHash.mockResolvedValue(makeAudit());
+
+    const res = await request(app).get("/verify?token=abc");
+
+    expect(res.status).toBe(200);
+    expect(res.text).toContain('action="/verify/action"');
+    expect(res.text).toContain("Legit Leverantör AB");
+    expect(res.text).toContain("92%");
+    expect(res.text).toContain('onsubmit="setTimeout');
+  });
+
+  it("is self-contained: inline <style>, no external Tailwind CDN/script", async () => {
+    db.findAuditByMagicLinkHash.mockResolvedValue(makeAudit());
+
+    const res = await request(app).get("/verify?token=abc");
+
+    expect(res.text).toContain("<style>");
+    expect(res.text).not.toContain("cdn.tailwindcss.com");
+    expect(res.text).not.toContain("<script");
+  });
+
+  it("renders the approved result from DB status without calling Fortnox", async () => {
+    db.findAuditByMagicLinkHash.mockResolvedValue(
+      makeAudit({ status: "approved" }),
+    );
+
+    const res = await request(app).get("/verify?token=abc");
+
+    expect(res.status).toBe(200);
+    expect(res.text).toContain("godkänd");
+    expect(res.text).not.toContain('action="/verify/action"');
+    expect(fortnox.getInvoice).not.toHaveBeenCalled();
+  });
+
+  it("renders the blocked result from DB status", async () => {
+    db.findAuditByMagicLinkHash.mockResolvedValue(
+      makeAudit({ status: "blocked" }),
+    );
+
+    const res = await request(app).get("/verify?token=abc");
+
+    expect(res.status).toBe(200);
+    expect(res.text).toContain("blockerats");
+    expect(res.text).not.toContain('action="/verify/action"');
+  });
+
+  it("shows 'already handled' when a pending flag was resolved in Fortnox", async () => {
+    db.findAuditByMagicLinkHash.mockResolvedValue(makeAudit());
+    fortnox.getInvoice.mockResolvedValue({
+      externalInvoiceId: "INV-555",
+      status: "Betald",
+    });
+
+    const res = await request(app).get("/verify?token=abc");
+
+    expect(res.status).toBe(200);
+    expect(res.text).toContain("Redan hanterad");
+  });
+
+  it("returns 410 for an expired link", async () => {
+    db.findAuditByMagicLinkHash.mockResolvedValue(
+      makeAudit({ magic_link_expires_at: new Date(Date.now() - 1000).toISOString() }),
+    );
+
+    const res = await request(app).get("/verify?token=abc");
+
+    expect(res.status).toBe(410);
+  });
+
+  it("returns 404 when no token is supplied", async () => {
+    const res = await request(app).get("/verify");
+
+    expect(res.status).toBe(404);
+    expect(db.findAuditByMagicLinkHash).not.toHaveBeenCalled();
+  });
+});
+
+describe("POST /verify/action (mutate + PRG redirect)", () => {
+  it("approve: unlocks in Fortnox, marks approved, trusts the account, 303 back to view", async () => {
+    db.findAuditByMagicLinkHash.mockResolvedValue(makeAudit());
+
+    const res = await request(app)
+      .post("/verify/action")
+      .type("form")
+      .send({ token: "abc", action: "approve" });
+
+    expect(res.status).toBe(303);
+    expect(res.headers.location).toBe("/verify?token=abc");
+    expect(fortnox.setInvoiceStatus).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "Klar" }),
+    );
+    expect(db.updateInvoiceAuditStatus).toHaveBeenCalledWith("audit-1", "approved");
+    expect(db.setBankAccountTrust).toHaveBeenCalledWith(
+      "vendor-1",
+      expect.anything(),
+      expect.anything(),
+      "trusted",
+    );
+  });
+
+  it("block: keeps the soft-lock (no Fortnox status change), marks blocked + suspicious, 303 back", async () => {
+    db.findAuditByMagicLinkHash.mockResolvedValue(makeAudit());
+
+    const res = await request(app)
+      .post("/verify/action")
+      .type("form")
+      .send({ token: "abc", action: "block" });
+
+    expect(res.status).toBe(303);
+    expect(res.headers.location).toBe("/verify?token=abc");
+    expect(fortnox.setInvoiceStatus).not.toHaveBeenCalled();
+    expect(db.updateInvoiceAuditStatus).toHaveBeenCalledWith("audit-1", "blocked");
+    expect(db.setBankAccountTrust).toHaveBeenCalledWith(
+      "vendor-1",
+      expect.anything(),
+      expect.anything(),
+      "suspicious",
+    );
+  });
+
+  it("double-submit: a lost single-use claim redirects without re-running side effects", async () => {
+    db.findAuditByMagicLinkHash.mockResolvedValue(makeAudit());
+    db.consumeMagicLink.mockResolvedValue(false);
+
+    const res = await request(app)
+      .post("/verify/action")
+      .type("form")
+      .send({ token: "abc", action: "approve" });
+
+    expect(res.status).toBe(303);
+    expect(res.headers.location).toBe("/verify?token=abc");
+    expect(fortnox.setInvoiceStatus).not.toHaveBeenCalled();
+    expect(db.updateInvoiceAuditStatus).not.toHaveBeenCalled();
+  });
+
+  it("rejects an unknown action with 400 before claiming the link", async () => {
+    db.findAuditByMagicLinkHash.mockResolvedValue(makeAudit());
+
+    const res = await request(app)
+      .post("/verify/action")
+      .type("form")
+      .send({ token: "abc", action: "frobnicate" });
+
+    expect(res.status).toBe(400);
+    expect(db.consumeMagicLink).not.toHaveBeenCalled();
+  });
+});
