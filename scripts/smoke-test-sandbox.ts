@@ -90,11 +90,8 @@ async function main(): Promise<void> {
   dump(`GET /companyinformation → ${company.status}`, company.body);
 
   // 2) Recent supplier invoices — reveals the SupplierInvoices list field names.
-  const list = await rawGet(
-    base,
-    "/supplierinvoices?limit=3&sortby=documentnumber&sortorder=descending",
-    token,
-  );
+  //    No sortby: supplier invoices reject it (400 "felaktigt fält för sortering").
+  const list = await rawGet(base, "/supplierinvoices?limit=3", token);
   dump(`GET /supplierinvoices (limit 3) → ${list.status}`, list.body);
 
   // Pick the first invoice number to inspect a single record + the PDF path.
@@ -109,8 +106,9 @@ async function main(): Promise<void> {
     const single = await rawGet(base, `/supplierinvoices/${firstId}`, token);
     dump(`GET /supplierinvoices/${firstId} → ${single.status}`, single.body);
 
-    // 4) PDF endpoint probe — verifies the path (CONFIRM at client.ts:~213)
+    // 4) PDF endpoint probe — verifies the path (CONFIRM at client.ts PDF note)
     //    WITHOUT downloading the binary: report status + content-type only.
+    //    Per the docs this should 404 (supplier invoices have no /pdf action).
     const pdf = await rawGet(
       base,
       `/supplierinvoices/${firstId}/pdf`,
@@ -120,7 +118,16 @@ async function main(): Promise<void> {
     dump(
       `GET /supplierinvoices/${firstId}/pdf (path probe)`,
       `status=${pdf.status} content-type=${pdf.contentType} ` +
-        `(404 here likely means the path is /externalprint, not /pdf)`,
+        `(404 expected — the real file is reached via file connections, see next)`,
+    );
+
+    // 4b) File connections — the documented route to a supplier invoice's source
+    //     file. Dump the structure so we can wire up real PDF retrieval (find
+    //     the FileId field, then the file/inbox/archive download path).
+    const fileConns = await rawGet(base, "/supplierinvoicefileconnections", token);
+    dump(
+      `GET /supplierinvoicefileconnections → ${fileConns.status}`,
+      fileConns.body,
     );
   } else {
     console.log(

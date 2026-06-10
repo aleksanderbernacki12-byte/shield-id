@@ -33,10 +33,15 @@ interface FortnoxTokenResponse {
   expires_in: number;
 }
 
-// NOTE: Fortnox's exact soft-lock mechanism and field names should be confirmed
-// against the live API once the developer account is approved. The HTTP plumbing
-// (per-tenant OAuth token, supplier-invoice endpoints) is in place; the precise
-// status field used for "Ej klar" is the open detail (see CLAUDE.md §6 CONFIRM).
+// CONFIRM (soft-lock mechanism) — official Fortnox docs: a SupplierInvoice has
+// NO settable free-text `status` field. State is expressed via booleans
+// (`Booked`, `Cancelled`) and approval sub-actions
+// (PUT /supplierinvoices/{id}/approvalpayment, /approvalbookkeep). So the
+// `status: "Ej klar"` PUT in setInvoiceStatus below is NOT a real Fortnox field
+// and will not soft-lock anything — the correct mechanism (most likely
+// withholding payment approval) must be picked from the live single-invoice
+// dump before USE_REAL_APIS=true. Until then this is mocked. Money-critical:
+// do not trust the live write until verified.
 export class FortnoxApiClient implements FortnoxClient {
   constructor(
     private readonly cfg: FortnoxConfig,
@@ -172,15 +177,18 @@ export class FortnoxApiClient implements FortnoxClient {
     );
   }
 
-  // Most recent supplier invoices first (descending document number), capped at
-  // `limit` — the historical trial scan reads the latest 30.
+  // First `limit` supplier invoices in Fortnox's default order. Supplier
+  // invoices do NOT support sortby=documentnumber (it 400s: "Ett felaktigt fält
+  // för sortering har använts"), and the resource exposes no documented sort
+  // field — so we sample the default page. Order isn't critical here: this only
+  // feeds the trial vendor-count tier estimate.
   async listRecentSupplierInvoices(input: {
     tenantId: string;
     limit: number;
   }): Promise<FortnoxSupplierInvoiceSummary[]> {
     const response = await this.request(
       input.tenantId,
-      `/supplierinvoices?limit=${input.limit}&sortby=documentnumber&sortorder=descending`,
+      `/supplierinvoices?limit=${input.limit}`,
       { method: "GET" },
     );
     const json = (await response.json()) as {
@@ -212,13 +220,17 @@ export class FortnoxApiClient implements FortnoxClient {
     };
   }
 
-  // NOTE: Confirm the exact PDF endpoint against the live Fortnox API once
-  // the developer account is approved. The `/pdf` suffix is the common pattern;
-  // Fortnox may use `/externalprint` or a different path for supplier invoices.
+  // CONFIRM (PDF path) — official Fortnox docs: supplier invoices have NO
+  // /pdf or /externalprint action (only customer Invoices expose print/preview).
+  // The source document is reached via SupplierInvoiceFileConnections: list the
+  // connection for the invoice to get a FileId, then download it from the
+  // file/inbox/archive API. The `/supplierinvoices/{id}/pdf` call below will
+  // therefore 404 against the live API — wire up the file-connection flow once
+  // the smoke test confirms the exact field names. The webhook already falls
+  // back to JSON metadata on failure, so fraud detection degrades gracefully.
   //
-  // The PDF may not be generated the instant the webhook fires, so transient
-  // 404/429 responses are retried with exponential backoff. On final failure we
-  // throw; the webhook route then falls back to the JSON metadata.
+  // The file may lag the webhook, so transient 404/429 responses are retried
+  // with exponential backoff before giving up.
   async getInvoicePdf(input: {
     tenantId: string;
     externalInvoiceId: string;
