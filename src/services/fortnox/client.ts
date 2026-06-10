@@ -10,7 +10,6 @@ import type { FortnoxConfig } from "../../lib/config";
 import { findIntegration, updateIntegrationTokens } from "../../db/queries";
 import { logger } from "../../lib/logger";
 
-const FORTNOX_API_BASE = "https://api.fortnox.se/3";
 const FORTNOX_PLATFORM = "fortnox";
 // Refresh slightly ahead of expiry so an in-flight request never races the clock.
 const TOKEN_EXPIRY_SKEW_MS = 60_000;
@@ -123,7 +122,7 @@ export class FortnoxApiClient implements FortnoxClient {
     init: { method: string; body?: unknown },
   ): Promise<Response> {
     const token = await this.accessTokenFor(tenantId);
-    const response = await fetch(`${FORTNOX_API_BASE}${path}`, {
+    const response = await fetch(`${this.cfg.apiBaseUrl}${path}`, {
       method: init.method,
       headers: {
         Authorization: `Bearer ${token}`,
@@ -224,7 +223,7 @@ export class FortnoxApiClient implements FortnoxClient {
     tenantId: string;
     externalInvoiceId: string;
   }): Promise<Buffer> {
-    const url = `${FORTNOX_API_BASE}/supplierinvoices/${input.externalInvoiceId}/pdf`;
+    const url = `${this.cfg.apiBaseUrl}/supplierinvoices/${input.externalInvoiceId}/pdf`;
 
     for (let attempt = 1; attempt <= this.retry.attempts; attempt++) {
       const token = await this.accessTokenFor(input.tenantId);

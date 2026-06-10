@@ -23,6 +23,7 @@ const CFG: FortnoxConfig = {
   clientSecret: "client-secret",
   webhookSecret: "webhook-secret",
   tokenUrl: "https://token.test/oauth/token",
+  apiBaseUrl: "https://api.fortnox.test/3",
 };
 
 const TENANT_ID = "tenant-1";
@@ -138,6 +139,10 @@ describe("FortnoxApiClient — token refresh", () => {
 
     expect(db.updateIntegrationTokens).not.toHaveBeenCalled();
     expect(fetchMock).toHaveBeenCalledTimes(1);
+    // The request targets the configured (overridable) API base, not a hardcoded host.
+    expect(String(fetchMock.mock.calls[0]![0])).toBe(
+      `${CFG.apiBaseUrl}/supplierinvoices/${INVOICE_ID}`,
+    );
     const init = fetchMock.mock.calls[0]![1] as RequestInit;
     expect((init.headers as Record<string, string>).Authorization).toBe(
       "Bearer access-current",

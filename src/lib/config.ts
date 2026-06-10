@@ -29,6 +29,9 @@ export interface FortnoxConfig {
   clientSecret: string;
   webhookSecret: string;
   tokenUrl: string;
+  // API base (no trailing slash). Override via FORTNOX_API_BASE_URL to point a
+  // smoke test at the Fortnox sandbox/test environment without code changes.
+  apiBaseUrl: string;
 }
 
 export interface StripeConfig {
@@ -95,6 +98,10 @@ export const config: AppConfig = {
     tokenUrl: optional(
       "FORTNOX_TOKEN_URL",
       "https://apps.fortnox.se/oauth-v1/token",
+    ),
+    apiBaseUrl: optional("FORTNOX_API_BASE_URL", "https://api.fortnox.se/3").replace(
+      /\/+$/,
+      "",
     ),
   },
   stripe: {
