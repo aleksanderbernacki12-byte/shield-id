@@ -179,18 +179,54 @@ describe("FortnoxApiClient — token refresh", () => {
   });
 });
 
-describe("FortnoxApiClient — getInvoicePdf retry", () => {
+describe("FortnoxApiClient — getInvoicePdf via file connections", () => {
   beforeEach(() => {
     db.findIntegration.mockResolvedValue(integration());
   });
 
-  it("retries transient 404s and succeeds once the PDF is ready", async () => {
+  // File-connections list always resolves INVOICE_ID to FILE-1; the inbox
+  // download is driven by `download`.
+  function mockFetch(download: () => Response) {
+    return vi.fn(async (url: string | URL) => {
+      if (String(url).includes("/supplierinvoicefileconnections")) {
+        return jsonResponse({
+          SupplierInvoiceFileConnections: [
+            { FileId: "FILE-1", SupplierInvoiceNumber: INVOICE_ID },
+          ],
+        });
+      }
+      return download();
+    });
+  }
+
+  const downloadCalls = (mock: ReturnType<typeof vi.fn>): unknown[] =>
+    mock.mock.calls.filter((call) => String(call[0]).includes("/inbox/"));
+
+  it("resolves the FileId from the connection and downloads the file", async () => {
     const pdf = Buffer.from("%PDF-1.7 fake");
-    let call = 0;
-    const fetchMock = vi.fn(async () => {
-      call += 1;
-      if (call < 3) return new Response("not ready", { status: 404 });
-      return new Response(pdf, { status: 200 });
+    const fetchMock = mockFetch(() => new Response(pdf, { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await newClient().getInvoicePdf({
+      tenantId: TENANT_ID,
+      externalInvoiceId: INVOICE_ID,
+    });
+
+    expect(result.equals(pdf)).toBe(true);
+    // Downloaded from the inbox file route with the resolved FileId.
+    expect(
+      fetchMock.mock.calls.some((c) => String(c[0]).includes("/inbox/FILE-1")),
+    ).toBe(true);
+  });
+
+  it("retries a transient 404 download and succeeds once the file is ready", async () => {
+    const pdf = Buffer.from("%PDF-1.7 fake");
+    let dl = 0;
+    const fetchMock = mockFetch(() => {
+      dl += 1;
+      return dl < 3
+        ? new Response("not ready", { status: 404 })
+        : new Response(pdf, { status: 200 });
     });
     vi.stubGlobal("fetch", fetchMock);
 
@@ -199,27 +235,44 @@ describe("FortnoxApiClient — getInvoicePdf retry", () => {
       externalInvoiceId: INVOICE_ID,
     });
 
-    expect(fetchMock).toHaveBeenCalledTimes(3);
     expect(result.equals(pdf)).toBe(true);
+    expect(downloadCalls(fetchMock)).toHaveLength(3);
   });
 
-  it("gives up after the configured number of retryable failures", async () => {
-    const fetchMock = vi.fn(async () => new Response("rate limited", { status: 429 }));
+  it("gives up after the configured number of retryable download failures", async () => {
+    const fetchMock = mockFetch(() => new Response("rate limited", { status: 429 }));
     vi.stubGlobal("fetch", fetchMock);
 
     await expect(
       newClient().getInvoicePdf({ tenantId: TENANT_ID, externalInvoiceId: INVOICE_ID }),
-    ).rejects.toThrow(/PDF fetch failed/i);
-    expect(fetchMock).toHaveBeenCalledTimes(3);
+    ).rejects.toThrow(/file download failed/i);
+    expect(downloadCalls(fetchMock)).toHaveLength(3);
   });
 
-  it("does not retry a non-retryable status", async () => {
-    const fetchMock = vi.fn(async () => new Response("boom", { status: 500 }));
+  it("does not retry a non-retryable download status", async () => {
+    const fetchMock = mockFetch(() => new Response("boom", { status: 500 }));
     vi.stubGlobal("fetch", fetchMock);
 
     await expect(
       newClient().getInvoicePdf({ tenantId: TENANT_ID, externalInvoiceId: INVOICE_ID }),
     ).rejects.toThrow(/500/);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(downloadCalls(fetchMock)).toHaveLength(1);
+  });
+
+  it("retries then throws when no file is connected to the invoice yet", async () => {
+    const fetchMock = vi.fn(async (url: string | URL) => {
+      if (String(url).includes("/supplierinvoicefileconnections")) {
+        return jsonResponse({ SupplierInvoiceFileConnections: [] });
+      }
+      return new Response("unexpected", { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(
+      newClient().getInvoicePdf({ tenantId: TENANT_ID, externalInvoiceId: INVOICE_ID }),
+    ).rejects.toThrow(/no file connection/i);
+    // Only the connections endpoint is hit (one per attempt), never a download.
+    expect(downloadCalls(fetchMock)).toHaveLength(0);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 });

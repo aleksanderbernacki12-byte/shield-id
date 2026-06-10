@@ -145,24 +145,24 @@ export class FortnoxApiClient implements FortnoxClient {
     return response;
   }
 
+  // Verified live: a Fortnox SupplierInvoice has no settable status field, so we
+  // record the soft-lock state in the free-text `Comments` field instead, e.g.
+  // "Shield-ID: Ej klar". This is the operator-visible marker inside Fortnox;
+  // the authoritative lock state lives in our own invoice_audits. Note this
+  // overwrites any existing Comments (same single-field PUT as addInvoiceComment).
   async setInvoiceStatus(update: FortnoxStatusUpdate): Promise<void> {
+    const comment = `Shield-ID: ${update.status}`;
     await this.request(
       update.tenantId,
       `/supplierinvoices/${update.externalInvoiceId}`,
       {
         method: "PUT",
-        body: {
-          SupplierInvoice: {
-            FinalPayDate: null,
-            Cancelled: false,
-            status: update.status,
-          },
-        },
+        body: { SupplierInvoice: { Comments: comment } },
       },
     );
     logger.info(
       { externalInvoiceId: update.externalInvoiceId, status: update.status },
-      "Fortnox invoice status updated",
+      "Fortnox supplier-invoice soft-lock marker written to Comments",
     );
   }
 
@@ -220,41 +220,76 @@ export class FortnoxApiClient implements FortnoxClient {
     };
   }
 
-  // CONFIRM (PDF path) — official Fortnox docs: supplier invoices have NO
-  // /pdf or /externalprint action (only customer Invoices expose print/preview).
-  // The source document is reached via SupplierInvoiceFileConnections: list the
-  // connection for the invoice to get a FileId, then download it from the
-  // file/inbox/archive API. The `/supplierinvoices/{id}/pdf` call below will
-  // therefore 404 against the live API — wire up the file-connection flow once
-  // the smoke test confirms the exact field names. The webhook already falls
-  // back to JSON metadata on failure, so fraud detection degrades gracefully.
+  // Finds the file linked to a supplier invoice via SupplierInvoiceFileConnections
+  // and returns its FileId, or null if no file is connected yet. Verified live:
+  // the connection list carries `SupplierInvoiceNumber` + `FileId`.
   //
-  // The file may lag the webhook, so transient 404/429 responses are retried
-  // with exponential backoff before giving up.
+  // IMPORTANT: the OAuth integration MUST include the `supplierinvoicefileconnection`
+  // scope (enable it in the Fortnox Developer Portal) — without it this GET
+  // returns 403 in production.
+  private async resolveSupplierInvoiceFileId(
+    tenantId: string,
+    externalInvoiceId: string,
+  ): Promise<string | null> {
+    const response = await this.request(
+      tenantId,
+      "/supplierinvoicefileconnections",
+      { method: "GET" },
+    );
+    const json = (await response.json()) as {
+      SupplierInvoiceFileConnections?: {
+        FileId?: string;
+        SupplierInvoiceNumber?: string;
+      }[];
+    };
+    const match = (json.SupplierInvoiceFileConnections ?? []).find(
+      (connection) => connection.SupplierInvoiceNumber === externalInvoiceId,
+    );
+    return match?.FileId ?? null;
+  }
+
+  // Verified live: supplier invoices have NO /pdf endpoint. The source document
+  // is reached in two steps — resolve the FileId from SupplierInvoiceFileConnections,
+  // then download the file binary from the inbox file API. The file (and its
+  // connection) can lag the webhook, so a missing connection or a transient
+  // 404/429 download is retried with exponential backoff. On final failure we
+  // throw; the webhook route then falls back to JSON metadata.
+  //
+  // IMPORTANT: requires the `supplierinvoicefileconnection` scope on the Fortnox
+  // integration (Developer Portal) — see resolveSupplierInvoiceFileId.
   async getInvoicePdf(input: {
     tenantId: string;
     externalInvoiceId: string;
   }): Promise<Buffer> {
-    const url = `${this.cfg.apiBaseUrl}/supplierinvoices/${input.externalInvoiceId}/pdf`;
-
     for (let attempt = 1; attempt <= this.retry.attempts; attempt++) {
-      const token = await this.accessTokenFor(input.tenantId);
-      const response = await fetch(url, {
-        method: "GET",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: "application/pdf",
-        },
-      });
+      const fileId = await this.resolveSupplierInvoiceFileId(
+        input.tenantId,
+        input.externalInvoiceId,
+      );
 
-      if (response.ok) {
-        return Buffer.from(await response.arrayBuffer());
-      }
+      if (fileId) {
+        const token = await this.accessTokenFor(input.tenantId);
+        const response = await fetch(`${this.cfg.apiBaseUrl}/inbox/${fileId}`, {
+          method: "GET",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: "application/octet-stream",
+          },
+        });
 
-      const isLastAttempt = attempt === this.retry.attempts;
-      if (!RETRYABLE_PDF_STATUS.has(response.status) || isLastAttempt) {
+        if (response.ok) {
+          return Buffer.from(await response.arrayBuffer());
+        }
+
+        const isLastAttempt = attempt === this.retry.attempts;
+        if (!RETRYABLE_PDF_STATUS.has(response.status) || isLastAttempt) {
+          throw new Error(
+            `Fortnox file download failed for invoice ${input.externalInvoiceId}: ${response.status}`,
+          );
+        }
+      } else if (attempt === this.retry.attempts) {
         throw new Error(
-          `Fortnox PDF fetch failed for invoice ${input.externalInvoiceId}: ${response.status}`,
+          `No file connection for supplier invoice ${input.externalInvoiceId} after ${this.retry.attempts} attempts`,
         );
       }
 
@@ -262,11 +297,11 @@ export class FortnoxApiClient implements FortnoxClient {
       logger.warn(
         {
           externalInvoiceId: input.externalInvoiceId,
-          status: response.status,
+          fileId,
           attempt,
           delayMs,
         },
-        "Fortnox PDF not ready, retrying with backoff",
+        "Fortnox supplier-invoice file not ready, retrying with backoff",
       );
       await sleep(delayMs);
     }
