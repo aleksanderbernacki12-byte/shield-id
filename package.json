@@ -7,6 +7,7 @@
     "build:verify-styles": "node scripts/build-verify-styles.mjs",
     "build": "npm run build:verify-styles && tsc",
     "format": "prettier --write \"src/**/*.ts\"",
+    "smoke:sandbox": "node scripts/smoke-test-sandbox.ts",
     "test": "vitest"
   },
   "dependencies": {
