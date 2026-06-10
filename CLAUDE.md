@@ -59,7 +59,7 @@ On each invoice webhook, compare the current invoice against the historical vend
 - **GREEN (No Action):** Matches historical vendor patterns (Bankgiro, PDF metadata). Do nothing.
 - **YELLOW (Silent Warning):** Minor anomaly (e.g. amount >300% of historical average, or a new-but-safe PDF creator tool). Add a comment/tag to the invoice in the external system. **Do not block.**
 - **RED (Soft Lock + Notification):** Critical anomaly (e.g. Bankgiro/IBAN changed and does not match vendor history, or PDF metadata matches known fraud-generation tools).
-  - **Action:** Immediately call the Fortnox API to set invoice status to `"Ej klar"` (Soft Lock), keeping it out of the payment file.
+  - **Action:** Immediately call the Fortnox API to mark the invoice as a soft-lock. **Verified live:** Fortnox supplier invoices have **no settable status field**, so `setInvoiceStatus` writes the marker `"Shield-ID: Ej klar"` into the free-text `Comments` field. The **authoritative lock state lives in `invoice_audits`**, not in Fortnox — the comment is only the operator-visible signal.
   - **Notification:** Send an immediate SMS to the tenant admin with a secure, single-use cryptographic Magic Link to the `/verify?token=XYZ` endpoint.
 
 ## 6. Interaction Flow & State Synchronization
@@ -67,7 +67,7 @@ Zero-UI philosophy.
 - Admin receives an SMS with a tokenized URL when a RED flag occurs.
 - On click, the backend queries Fortnox **in real-time** to check the invoice status before rendering options.
 - If already resolved manually in Fortnox → display current status. If still locked → display the AI audit summary and two actions: **[Approve & Unlock]** or **[Block Permanently]**.
-- **Runtime decision (CONFIRM):** `/verify` is currently specified as an Express route in this backend. The original spec also mentioned a Supabase Edge Function — note that Edge Functions run on Deno, a different runtime from this Express/Node app. Pick one; do not split logic across both.
+- **Runtime decision (RESOLVED):** `/verify` is implemented as an **Express route** (`src/routes/verify.ts`), server-rendered HTML with an inlined, purged Tailwind stylesheet (no external CDN/script — CSP-safe). The Supabase Edge Function option was dropped; all logic lives in this Express/Node app.
 
 ## 7. Code Style & Conventions
 - **Naming:** `camelCase` for TS variables/functions, `PascalCase` for classes/interfaces, `snake_case` for all DB tables/columns.
@@ -100,14 +100,16 @@ Schema invariants (enforced in 0001_init.sql):
 ## 10. Testing & Mocking Strategy
 - **Test runner:** **Vitest** (fast, native TS/ESM). Run with `npm test`. Config lives in `vitest.config.ts` (or `vite.config.ts`).
 - **OpenAI Mock:** Provide a local mock for the OpenAI service. When `NODE_ENV=development`, intercept the request and return a simulated `GREEN`/`YELLOW`/`RED` based on hardcoded trigger words or amounts (e.g. amount `999999` → `RED`).
-- **Fortnox Sandbox:** Mock all outgoing PUT/POST to Fortnox (`/invoices/{id}`) during development unless `USE_REAL_APIS=true`.
+- **Fortnox Sandbox:** Mock all outgoing PUT/POST to Fortnox (`/supplierinvoices/{id}`) during development unless `USE_REAL_APIS=true`. The API base URL is configurable via `FORTNOX_API_BASE_URL` for sandbox runs, and `scripts/smoke-test-sandbox.ts` (`npm run smoke:sandbox`) does read-only live calls. **Verified Fortnox specifics:** supplier invoices have no `sortby` field (don't sort the list) and no `/pdf` endpoint — the source file is fetched via `SupplierInvoiceFileConnections` → `/inbox/{FileId}`, which requires the `supplierinvoicefileconnection` OAuth scope.
 
 ## 11. Environment Variables
-Document every variable in `.env.example`. Never commit real secrets. Proposed set (CONFIRM against actual code):
+Document every variable in `.env.example` (the canonical list). Never commit real secrets. Current set:
 ```
 NODE_ENV=development
 PORT=3000
-USE_REAL_APIS=false
+BASE_URL=                         # public URL for magic links; defaults to http://localhost:$PORT
+USE_REAL_APIS=false               # single global switch: flips Fortnox + OpenAI + SMS to real
+REQUIRE_WEBHOOK_SIGNATURE=true    # reject unsigned webhooks; false only for local dev
 
 SUPABASE_URL=
 SUPABASE_SERVICE_ROLE_KEY=
@@ -120,8 +122,40 @@ TWILIO_ACCOUNT_SID=
 TWILIO_AUTH_TOKEN=
 TWILIO_FROM_NUMBER=
 
+# Fortnox
+FORTNOX_CLIENT_ID=
 FORTNOX_CLIENT_SECRET=
 FORTNOX_WEBHOOK_SECRET=
+FORTNOX_TOKEN_URL=https://apps.fortnox.se/oauth-v1/token
+FORTNOX_API_BASE_URL=https://api.fortnox.se/3
+FORTNOX_AUTH_URL=https://apps.fortnox.se/oauth-v1/auth
+FORTNOX_OAUTH_SCOPE=companyinformation supplierinvoice supplierinvoicefileconnection
+FORTNOX_OAUTH_TENANT_ID=          # sandbox-only fallback tenant when OAuth state is omitted
+# FORTNOX_ACCESS_TOKEN is written automatically by the OAuth callback in dev (sandbox aid)
+
+# Stripe (billing → subscription lifecycle)
+STRIPE_SECRET_KEY=
+STRIPE_WEBHOOK_SECRET=
 
 MAGIC_LINK_SECRET=
+CRON_SECRET=                      # shared secret for /internal/cron/* (Bearer or x-cron-secret)
 ```
+
+## 12. Current Implementation Status (as of 2026-06-10)
+Health: **122/122 Vitest tests green**, `tsc --noEmit` clean across `tsconfig.json`, `tsconfig.test.json`, `tsconfig.scripts.json`.
+
+**Built & tested**
+- **Detection pipeline:** Fortnox webhook → signature verify → adapter → `UniversalInvoice` → risk engine (AI + DB history) → GREEN/YELLOW/RED. Idempotent via `UNIQUE (tenant_id, external_invoice_id)`; PDF metadata extraction with retry + JSON fallback.
+- **Fortnox integration (verified against live sandbox):** per-tenant OAuth (`GET /fortnox/auth` → consent → `GET /fortnox/callback`) with automatic token refresh; configurable API base URL; read-only smoke test (`npm run smoke:sandbox`). Soft-lock via `Comments`, PDF via `SupplierInvoiceFileConnections` → `/inbox/{FileId}` (see §5/§10).
+- **Zero-UI verify view:** Express `/verify` (PRG, single-use 48h token, real-time Fortnox status check), self-contained Tailwind.
+- **Subscription lifecycle (PLG):** trial (14d) → grace (day 15–16) → paused (day 17+); tier by unique-vendor count; webhook gating for `paused`; time-based sweep + retry-scan via internal cron endpoints.
+- **Stripe billing bridge:** `POST /webhooks/stripe` (signature-verified) handling `checkout.session.completed`, `invoice.paid` (→ subscribed), `customer.subscription.deleted` / `invoice.payment_failed` (→ paused).
+- **Migrations:** `0001`–`0008` (subscription states, scan retries, Stripe link, pg_cron jobs).
+
+**Deployment steps NOT yet done** (code ready, ask before running — touches prod/DB):
+- Run migration `0008_cron_jobs.sql` + store Vault secrets (`shield_api_url`, `shield_cron_secret`) in Supabase.
+- Register `/webhooks/stripe` in the Stripe dashboard; set `STRIPE_*` secrets.
+- Enable the `supplierinvoicefileconnection` scope on the Fortnox app; **existing tenants must re-run OAuth** to mint a token carrying the new scope.
+- Deploy the backend (no Dockerfile/deploy config yet) — needed for a public URL before crons/webhooks work.
+
+**Open follow-ups (not blocking):** the `/inbox/{FileId}` binary download path is implemented to the documented structure but not yet empirically downloaded in the smoke test; the soft-lock `Comments` write overwrites any existing comment (shared single-field PUT with `addInvoiceComment`).
