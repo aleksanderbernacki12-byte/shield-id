@@ -32,6 +32,10 @@ export interface FortnoxConfig {
   // API base (no trailing slash). Override via FORTNOX_API_BASE_URL to point a
   // smoke test at the Fortnox sandbox/test environment without code changes.
   apiBaseUrl: string;
+  // OAuth authorize endpoint + requested scopes, used by GET /fortnox/auth to
+  // build the consent redirect.
+  authUrl: string;
+  scope: string;
 }
 
 export interface StripeConfig {
@@ -103,6 +107,8 @@ export const config: AppConfig = {
       /\/+$/,
       "",
     ),
+    authUrl: optional("FORTNOX_AUTH_URL", "https://apps.fortnox.se/oauth-v1/auth"),
+    scope: optional("FORTNOX_OAUTH_SCOPE", "companyinformation supplierinvoice"),
   },
   stripe: {
     secretKey: optional("STRIPE_SECRET_KEY"),

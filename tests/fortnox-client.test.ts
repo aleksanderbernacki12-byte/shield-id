@@ -24,6 +24,8 @@ const CFG: FortnoxConfig = {
   webhookSecret: "webhook-secret",
   tokenUrl: "https://token.test/oauth/token",
   apiBaseUrl: "https://api.fortnox.test/3",
+  authUrl: "https://auth.test/oauth/auth",
+  scope: "companyinformation supplierinvoice",
 };
 
 const TENANT_ID = "tenant-1";

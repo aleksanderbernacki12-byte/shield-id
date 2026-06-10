@@ -81,7 +81,7 @@ describe("GET /fortnox/callback (integration)", () => {
 
     // Client is let in right away.
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ status: "connected" });
+    expect(res.body).toEqual({ status: "connected", tenantId: "tenant-xyz" });
 
     // Integration persisted for the tenant carried in `state`.
     expect(save).toHaveBeenCalledTimes(1);
