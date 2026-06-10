@@ -1,0 +1,38 @@
+# Dependencies & build output (rebuilt inside the image)
+node_modules/
+dist/
+src/styles/verify.output.css
+
+# Secrets — must NEVER enter the image; inject as env vars at deploy time
+.env
+.env.*
+!.env.example
+
+# VCS & CI
+.git/
+.gitignore
+.github/
+
+# Tests & coverage (not needed at runtime)
+tests/
+coverage/
+vitest.config.ts
+tsconfig.test.json
+
+# Local tooling & docs
+.vscode/
+.idea/
+.claude/
+.DS_Store
+*.log
+*.md
+.prettierignore
+
+# Database migrations (applied via Supabase, not from the container)
+supabase/
+
+# Local-only scripts (sandbox smoke/E2E harnesses; build-verify-styles.mjs is
+# copied explicitly in the Dockerfile)
+scripts/smoke-test-sandbox.ts
+scripts/e2e-red-sandbox.ts
+tsconfig.scripts.json
