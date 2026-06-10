@@ -9,10 +9,17 @@ let provider: AiProvider | undefined;
 // Mocked unless USE_REAL_APIS=true (CLAUDE.md §8/§10) — never spend tokens by default.
 export function getAiProvider(): AiProvider {
   if (!provider) {
-    provider = config.useRealApis
-      ? new OpenAiProvider(config.openai)
-      : new MockAiProvider();
-    logger.info({ real: config.useRealApis }, "AI provider initialized");
+    // The AI sits on the critical path of every webhook (analyzeInvoice throws
+    // if it fails) — real mode without an API key would 500 the whole flow, so
+    // fall back to the deterministic mock and say so loudly.
+    if (config.useRealApis && !config.openai.apiKey) {
+      logger.warn(
+        "USE_REAL_APIS=true but OPENAI_API_KEY is missing — AI falls back to the deterministic mock",
+      );
+    }
+    const useReal = config.useRealApis && Boolean(config.openai.apiKey);
+    provider = useReal ? new OpenAiProvider(config.openai) : new MockAiProvider();
+    logger.info({ real: useReal }, "AI provider initialized");
   }
   return provider;
 }
