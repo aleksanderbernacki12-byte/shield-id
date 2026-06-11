@@ -94,6 +94,51 @@ const SUSPICIOUS_CASE: AiAssessmentInput = {
   layoutHistory: { previouslyBlocked: false, reusedByOtherVendor: false },
 };
 
+// Genuinely ambiguous, not fraudulent: trusted account, clean Fortnox PDF, but
+// the amount is 60% above the vendor's average and one line is vague ad-hoc
+// work instead of the usual contract wording. No urgency cues, no account-change
+// notes. The engine should flag it for a look (YELLOW) without escalating to RED.
+const BORDERLINE_CASE: AiAssessmentInput = {
+  invoice: {
+    tenantId: "tenant-calibration",
+    externalInvoiceId: "CAL-BORD-1",
+    vendor: {
+      externalVendorId: "V-CLEAN",
+      name: "Renia Lokalvård AB",
+      orgNumber: "556677-8899",
+    },
+    // Same trusted account as the vendor's history.
+    bankAccount: { type: "bankgiro", number: "50501055" },
+    amount: 19440,
+    currency: "SEK",
+    invoiceDate: "2026-06-05",
+    dueDate: "2026-07-05",
+    pdfMetadata: { creator: "Fortnox", producer: "Fortnox Fakturering" },
+    rawPayload: {
+      lines: [
+        {
+          description: "Lokalvård kontor Sveavägen 14, maj 2026, enligt avtal A-2024-117",
+          quantity: 1,
+          unitPrice: 9900,
+        },
+        {
+          description: "Extra konsultation / Ad-hoc",
+          quantity: 1,
+          unitPrice: 9540,
+        },
+      ],
+      paymentTermsDays: 30,
+      reference: "Anna Lindqvist",
+    },
+  },
+  knownBankAccounts: [
+    { type: "bankgiro", number: "50501055", trustLevel: "trusted" },
+  ],
+  historicalAverageAmount: 12150,
+  knownPdfFingerprints: [{ creator: "Fortnox", producer: "Fortnox Fakturering" }],
+  layoutHistory: { previouslyBlocked: false, reusedByOtherVendor: false },
+};
+
 async function runCase(
   provider: OpenAiProvider,
   label: string,
@@ -126,26 +171,52 @@ async function runCase(
   return pass;
 }
 
+const CASES: {
+  label: string;
+  input: AiAssessmentInput;
+  acceptable: RiskLevel[];
+}[] = [
+  { label: "1. CLEAN CASE", input: CLEAN_CASE, acceptable: ["GREEN"] },
+  { label: "2. SUSPICIOUS CASE", input: SUSPICIOUS_CASE, acceptable: ["YELLOW", "RED"] },
+  // Must be flagged but NOT escalated: exactly YELLOW.
+  { label: "3. BORDERLINE CASE", input: BORDERLINE_CASE, acceptable: ["YELLOW"] },
+];
+
 async function main(): Promise<void> {
   if (!config.openai.apiKey) {
     throw new Error("OPENAI_API_KEY saknas i .env — kan inte kalibrera skarpt.");
   }
-  console.log(`Kalibrering mot OpenAI (modell: ${config.openai.model}) — skarpa anrop.`);
 
+  // Optional filter: `... scripts/ai-calibration.ts CAL-BORD-1` runs one case.
+  const onlyId = process.argv[2];
+  const selected = onlyId
+    ? CASES.filter((c) => c.input.invoice.externalInvoiceId === onlyId)
+    : CASES;
+  if (selected.length === 0) {
+    throw new Error(
+      `Inget fall med id "${onlyId}". Tillgängliga: ${CASES.map((c) => c.input.invoice.externalInvoiceId).join(", ")}`,
+    );
+  }
+
+  console.log(`Kalibrering mot OpenAI (modell: ${config.openai.model}) — skarpa anrop.`);
   const provider = new OpenAiProvider(config.openai);
 
-  const cleanPass = await runCase(provider, "1. CLEAN CASE", CLEAN_CASE, ["GREEN"]);
-  const suspiciousPass = await runCase(
-    provider,
-    "2. SUSPICIOUS CASE",
-    SUSPICIOUS_CASE,
-    ["YELLOW", "RED"],
-  );
+  const results: { label: string; pass: boolean }[] = [];
+  for (const testCase of selected) {
+    const pass = await runCase(
+      provider,
+      testCase.label,
+      testCase.input,
+      testCase.acceptable,
+    );
+    results.push({ label: testCase.label, pass });
+  }
 
   banner("Resultat");
-  console.log(`Clean Case:      ${cleanPass ? "✅ PASS" : "❌ FAIL"}`);
-  console.log(`Suspicious Case: ${suspiciousPass ? "✅ PASS" : "❌ FAIL"}`);
-  if (!cleanPass || !suspiciousPass) process.exitCode = 1;
+  for (const { label, pass } of results) {
+    console.log(`${label}: ${pass ? "✅ PASS" : "❌ FAIL"}`);
+  }
+  if (results.some((r) => !r.pass)) process.exitCode = 1;
 }
 
 main().catch((error: unknown) => {
