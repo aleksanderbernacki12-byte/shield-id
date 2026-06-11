@@ -47,6 +47,7 @@ function integration(over: Partial<PlatformIntegrationRow> = {}): PlatformIntegr
     detected_vendor_count: 0,
     stripe_subscription_id: null,
     stripe_customer_id: null,
+    current_period_end: null,
     created_at: new Date().toISOString(),
     ...over,
   };

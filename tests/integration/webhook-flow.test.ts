@@ -347,6 +347,7 @@ describe("Webhook business flow", () => {
       detected_vendor_count: 5,
       stripe_subscription_id: null,
       stripe_customer_id: null,
+      current_period_end: null,
       created_at: new Date().toISOString(),
     };
   }

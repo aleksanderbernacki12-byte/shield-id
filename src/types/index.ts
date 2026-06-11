@@ -200,6 +200,8 @@ export interface PlatformIntegrationRow {
   detected_vendor_count: number;
   stripe_subscription_id: string | null;
   stripe_customer_id: string | null;
+  /** Paid-through timestamp from Stripe (checkout/invoice.paid); null until linked. */
+  current_period_end: string | null;
   created_at: string;
 }
 
