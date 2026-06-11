@@ -4,7 +4,7 @@ import { config } from "../lib/config";
 import { logger } from "../lib/logger";
 import {
   linkStripeSubscription,
-  setStatusByStripeSubscription,
+  updateBillingByStripeRef,
 } from "../db/queries";
 
 export const stripeWebhookRouter = Router();
@@ -43,6 +43,66 @@ function subscriptionIdFromEvent(event: StripeEvent): string | null {
   return idOf(object.subscription);
 }
 
+// Customer id fallback — both subscriptions and invoices carry `customer`.
+function customerIdFromEvent(event: StripeEvent): string | null {
+  const object = event.data.object as unknown as Record<string, unknown>;
+  return idOf(object.customer);
+}
+
+// Billing-period end from an invoice payload: the latest line period end (epoch
+// seconds), falling back to the invoice-level period_end. Derived offline from
+// the webhook body — no extra Stripe API call.
+function periodEndFromInvoice(event: StripeEvent): string | null {
+  const object = event.data.object as unknown as {
+    period_end?: unknown;
+    lines?: { data?: { period?: { end?: unknown } }[] };
+  };
+  let maxEpoch = 0;
+  for (const line of object.lines?.data ?? []) {
+    const end = line.period?.end;
+    if (typeof end === "number" && end > maxEpoch) maxEpoch = end;
+  }
+  if (maxEpoch === 0 && typeof object.period_end === "number") {
+    maxEpoch = object.period_end;
+  }
+  return maxEpoch > 0 ? new Date(maxEpoch * 1000).toISOString() : null;
+}
+
+// The checkout payload carries no period end — it must be retrieved from the
+// subscription. Real API call, so it follows the project's mocking rule
+// (CLAUDE.md §8): only when USE_REAL_APIS=true. When skipped or failing we
+// return null and the first invoice.paid fills current_period_end instead.
+// Reads both shapes: top-level current_period_end (older API versions) and
+// items.data[0].current_period_end (2025+ versions).
+async function retrieveCurrentPeriodEnd(
+  subscriptionId: string,
+): Promise<string | null> {
+  if (!config.useRealApis) return null;
+  try {
+    const subscription = (await getStripe().subscriptions.retrieve(
+      subscriptionId,
+    )) as unknown as {
+      current_period_end?: unknown;
+      items?: { data?: { current_period_end?: unknown }[] };
+    };
+    const epoch =
+      typeof subscription.current_period_end === "number"
+        ? subscription.current_period_end
+        : subscription.items?.data?.find(
+            (item) => typeof item.current_period_end === "number",
+          )?.current_period_end;
+    return typeof epoch === "number"
+      ? new Date(epoch * 1000).toISOString()
+      : null;
+  } catch (err) {
+    logger.warn(
+      { err, subscriptionId },
+      "Could not retrieve subscription period end — invoice.paid will set it",
+    );
+    return null;
+  }
+}
+
 // POST /webhooks/stripe — the public billing bridge. Mounted with express.raw,
 // so req.body is the exact bytes Stripe signed (required for constructEvent).
 stripeWebhookRouter.post("/", async (req, res) => {
@@ -77,12 +137,16 @@ stripeWebhookRouter.post("/", async (req, res) => {
           );
           break;
         }
+        const subscriptionId = idOf(session.subscription);
         const updated = await linkStripeSubscription(
           tenantId,
           FORTNOX_PLATFORM,
           {
-            subscriptionId: idOf(session.subscription),
+            subscriptionId,
             customerId: idOf(session.customer),
+            currentPeriodEnd: subscriptionId
+              ? await retrieveCurrentPeriodEnd(subscriptionId)
+              : null,
           },
         );
         if (updated === 0) {
@@ -97,55 +161,58 @@ stripeWebhookRouter.post("/", async (req, res) => {
       }
 
       // A successful recurring payment keeps (or restores) the subscription —
-      // resolve by the stored subscription id and mark subscribed, mirroring
-      // checkout.session.completed. This un-pauses a tenant whose earlier payment
-      // failed once the retry finally succeeds.
+      // mark subscribed and advance current_period_end from the invoice's line
+      // periods. This un-pauses a tenant whose earlier payment failed once the
+      // retry finally succeeds. Matched by subscription id, falling back to
+      // customer id when the invoice carries no subscription reference.
       case "invoice.paid": {
-        const subscriptionId = subscriptionIdFromEvent(event);
-        if (!subscriptionId) {
+        const ref = {
+          subscriptionId: subscriptionIdFromEvent(event),
+          customerId: customerIdFromEvent(event),
+        };
+        if (!ref.subscriptionId && !ref.customerId) {
           logger.warn(
             { eventId: event.id, type: event.type },
-            "Stripe invoice.paid without a subscription id",
+            "Stripe invoice.paid without subscription or customer id",
           );
           break;
         }
-        const updated = await setStatusByStripeSubscription(
-          subscriptionId,
-          "subscribed",
-        );
+        const updated = await updateBillingByStripeRef(ref, {
+          status: "subscribed",
+          currentPeriodEnd: periodEndFromInvoice(event),
+        });
         if (updated === 0) {
-          logger.warn(
-            { subscriptionId },
-            "Stripe invoice.paid: no integration matched subscription",
-          );
+          logger.warn({ ref }, "Stripe invoice.paid: no integration matched");
         } else {
-          logger.info({ subscriptionId }, "Stripe invoice paid → subscribed");
+          logger.info({ ref }, "Stripe invoice paid → subscribed");
         }
         break;
       }
 
       case "customer.subscription.deleted":
       case "invoice.payment_failed": {
-        const subscriptionId = subscriptionIdFromEvent(event);
-        if (!subscriptionId) {
+        const ref = {
+          subscriptionId: subscriptionIdFromEvent(event),
+          customerId: customerIdFromEvent(event),
+        };
+        if (!ref.subscriptionId && !ref.customerId) {
           logger.warn(
             { eventId: event.id, type: event.type },
-            "Stripe deactivation event without a subscription id",
+            "Stripe deactivation event without subscription or customer id",
           );
           break;
         }
-        const updated = await setStatusByStripeSubscription(
-          subscriptionId,
-          "paused",
-        );
+        const updated = await updateBillingByStripeRef(ref, {
+          status: "paused",
+        });
         if (updated === 0) {
           logger.warn(
-            { subscriptionId, type: event.type },
-            "Stripe deactivation: no integration matched subscription",
+            { ref, type: event.type },
+            "Stripe deactivation: no integration matched",
           );
         } else {
           logger.info(
-            { subscriptionId, type: event.type },
+            { ref, type: event.type },
             "Stripe subscription ended → paused",
           );
         }

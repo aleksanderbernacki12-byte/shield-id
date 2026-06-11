@@ -12,7 +12,7 @@ import Stripe from "stripe";
 import { stripeWebhookRouter } from "../src/routes/stripe-webhook";
 import {
   linkStripeSubscription,
-  setStatusByStripeSubscription,
+  updateBillingByStripeRef,
 } from "../src/db/queries";
 
 const { WEBHOOK_SECRET } = vi.hoisted(() => ({
@@ -21,14 +21,19 @@ const { WEBHOOK_SECRET } = vi.hoisted(() => ({
 
 vi.mock("../src/db/queries", () => ({
   linkStripeSubscription: vi.fn(),
-  setStatusByStripeSubscription: vi.fn(),
+  updateBillingByStripeRef: vi.fn(),
 }));
 vi.mock("../src/lib/config", () => ({
-  config: { stripe: { secretKey: "sk_test_x", webhookSecret: WEBHOOK_SECRET } },
+  // useRealApis=false keeps the checkout-time subscriptions.retrieve skipped —
+  // tests stay offline; current_period_end then comes from invoice.paid.
+  config: {
+    useRealApis: false,
+    stripe: { secretKey: "sk_test_x", webhookSecret: WEBHOOK_SECRET },
+  },
 }));
 
 const link = vi.mocked(linkStripeSubscription);
-const setStatus = vi.mocked(setStatusByStripeSubscription);
+const updateBilling = vi.mocked(updateBillingByStripeRef);
 
 const stripe = new Stripe("sk_test_x");
 
@@ -59,8 +64,12 @@ function post(payload: string, signature: string) {
 beforeEach(() => {
   vi.clearAllMocks();
   link.mockResolvedValue(1);
-  setStatus.mockResolvedValue(1);
+  updateBilling.mockResolvedValue(1);
 });
+
+// 2026-07-15T00:00:00Z in epoch seconds — the billing-period end used in payloads.
+const PERIOD_END_EPOCH = 1784073600;
+const PERIOD_END_ISO = new Date(PERIOD_END_EPOCH * 1000).toISOString();
 
 describe("POST /webhooks/stripe", () => {
   it("checkout.session.completed → marks the tenant subscribed", async () => {
@@ -78,33 +87,65 @@ describe("POST /webhooks/stripe", () => {
     expect(link).toHaveBeenCalledWith("tenant-1", "fortnox", {
       subscriptionId: "sub_123",
       customerId: "cus_123",
+      // useRealApis=false in the test config skips the subscriptions.retrieve.
+      currentPeriodEnd: null,
     });
-    expect(setStatus).not.toHaveBeenCalled();
+    expect(updateBilling).not.toHaveBeenCalled();
   });
 
-  it("invoice.paid → re-subscribes by the invoice's subscription id", async () => {
+  it("invoice.paid → re-subscribes and advances current_period_end from the line periods", async () => {
     const payload = eventBody("invoice.paid", {
       id: "in_2",
       subscription: "sub_789",
+      customer: "cus_789",
+      lines: {
+        data: [
+          { period: { start: 1, end: PERIOD_END_EPOCH - 1000 } },
+          { period: { start: 1, end: PERIOD_END_EPOCH } },
+        ],
+      },
     });
 
     const res = await post(payload, sign(payload));
 
     expect(res.status).toBe(200);
-    expect(setStatus).toHaveBeenCalledWith("sub_789", "subscribed");
+    expect(updateBilling).toHaveBeenCalledWith(
+      { subscriptionId: "sub_789", customerId: "cus_789" },
+      { status: "subscribed", currentPeriodEnd: PERIOD_END_ISO },
+    );
     expect(link).not.toHaveBeenCalled();
+  });
+
+  it("invoice.paid without subscription id → matches via the customer id fallback", async () => {
+    const payload = eventBody("invoice.paid", {
+      id: "in_3",
+      customer: "cus_only",
+      period_end: PERIOD_END_EPOCH,
+    });
+
+    const res = await post(payload, sign(payload));
+
+    expect(res.status).toBe(200);
+    expect(updateBilling).toHaveBeenCalledWith(
+      { subscriptionId: null, customerId: "cus_only" },
+      { status: "subscribed", currentPeriodEnd: PERIOD_END_ISO },
+    );
   });
 
   it("customer.subscription.deleted → pauses the matched integration", async () => {
     const payload = eventBody("customer.subscription.deleted", {
       id: "sub_123",
       object: "subscription",
+      customer: "cus_123",
     });
 
     const res = await post(payload, sign(payload));
 
     expect(res.status).toBe(200);
-    expect(setStatus).toHaveBeenCalledWith("sub_123", "paused");
+    expect(updateBilling).toHaveBeenCalledWith(
+      { subscriptionId: "sub_123", customerId: "cus_123" },
+      { status: "paused" },
+    );
     expect(link).not.toHaveBeenCalled();
   });
 
@@ -112,12 +153,16 @@ describe("POST /webhooks/stripe", () => {
     const payload = eventBody("invoice.payment_failed", {
       id: "in_1",
       subscription: "sub_456",
+      customer: "cus_456",
     });
 
     const res = await post(payload, sign(payload));
 
     expect(res.status).toBe(200);
-    expect(setStatus).toHaveBeenCalledWith("sub_456", "paused");
+    expect(updateBilling).toHaveBeenCalledWith(
+      { subscriptionId: "sub_456", customerId: "cus_456" },
+      { status: "paused" },
+    );
   });
 
   it("rejects a forged signature with 400 and touches nothing", async () => {
@@ -129,7 +174,7 @@ describe("POST /webhooks/stripe", () => {
 
     expect(res.status).toBe(400);
     expect(link).not.toHaveBeenCalled();
-    expect(setStatus).not.toHaveBeenCalled();
+    expect(updateBilling).not.toHaveBeenCalled();
   });
 
   it("rejects a signature made with the wrong secret with 400", async () => {
@@ -138,7 +183,7 @@ describe("POST /webhooks/stripe", () => {
     const res = await post(payload, sign(payload, "whsec_wrong"));
 
     expect(res.status).toBe(400);
-    expect(setStatus).not.toHaveBeenCalled();
+    expect(updateBilling).not.toHaveBeenCalled();
   });
 
   it("acknowledges checkout without client_reference_id but does nothing", async () => {
@@ -160,6 +205,6 @@ describe("POST /webhooks/stripe", () => {
 
     expect(res.status).toBe(200);
     expect(link).not.toHaveBeenCalled();
-    expect(setStatus).not.toHaveBeenCalled();
+    expect(updateBilling).not.toHaveBeenCalled();
   });
 });

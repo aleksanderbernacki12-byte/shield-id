@@ -259,19 +259,27 @@ export async function setSubscriptionStatus(
 
 // Stripe checkout completed: mark the tenant 'subscribed' and store the Stripe
 // subscription/customer ids so later Stripe events can be resolved back to this
-// integration. Returns rows updated (0 = no matching integration).
+// integration. current_period_end is only written when known (the checkout
+// payload doesn't carry it; the first invoice.paid fills it otherwise).
+// Returns rows updated (0 = no matching integration).
 export async function linkStripeSubscription(
   tenantId: string,
   platform: string,
-  stripe: { subscriptionId: string | null; customerId: string | null },
+  stripe: {
+    subscriptionId: string | null;
+    customerId: string | null;
+    currentPeriodEnd?: string | null;
+  },
 ): Promise<number> {
+  const patch: Record<string, unknown> = {
+    subscription_status: "subscribed",
+    stripe_subscription_id: stripe.subscriptionId,
+    stripe_customer_id: stripe.customerId,
+  };
+  if (stripe.currentPeriodEnd) patch.current_period_end = stripe.currentPeriodEnd;
   const { data, error } = await supabase
     .from("platform_integrations")
-    .update({
-      subscription_status: "subscribed",
-      stripe_subscription_id: stripe.subscriptionId,
-      stripe_customer_id: stripe.customerId,
-    })
+    .update(patch)
     .eq("tenant_id", tenantId)
     .eq("platform", platform)
     .select("id");
@@ -279,18 +287,29 @@ export async function linkStripeSubscription(
   return (data as { id: string }[] | null)?.length ?? 0;
 }
 
-// Sets subscription status on the integration matched by its stored Stripe
-// subscription id — used by later Stripe events that carry only the subscription
-// id (paid → subscribed, deleted/payment_failed → paused). Returns rows updated.
-export async function setStatusByStripeSubscription(
-  subscriptionId: string,
-  status: SubscriptionStatus,
+// Updates billing state on the integration matched by a Stripe reference —
+// preferring the subscription id, falling back to the customer id (some events
+// arrive without a subscription reference). Both columns are unique, so at most
+// one row matches. Used by invoice.paid (→ subscribed + current_period_end) and
+// subscription.deleted / invoice.payment_failed (→ paused). Returns rows updated.
+export async function updateBillingByStripeRef(
+  ref: { subscriptionId: string | null; customerId: string | null },
+  update: { status?: SubscriptionStatus; currentPeriodEnd?: string | null },
 ): Promise<number> {
-  const { data, error } = await supabase
-    .from("platform_integrations")
-    .update({ subscription_status: status })
-    .eq("stripe_subscription_id", subscriptionId)
-    .select("id");
+  const patch: Record<string, unknown> = {};
+  if (update.status) patch.subscription_status = update.status;
+  if (update.currentPeriodEnd) patch.current_period_end = update.currentPeriodEnd;
+  if (Object.keys(patch).length === 0) return 0;
+
+  let query = supabase.from("platform_integrations").update(patch);
+  if (ref.subscriptionId) {
+    query = query.eq("stripe_subscription_id", ref.subscriptionId);
+  } else if (ref.customerId) {
+    query = query.eq("stripe_customer_id", ref.customerId);
+  } else {
+    return 0;
+  }
+  const { data, error } = await query.select("id");
   if (error) throw error;
   return (data as { id: string }[] | null)?.length ?? 0;
 }
