@@ -110,7 +110,7 @@ export const config: AppConfig = {
     authUrl: optional("FORTNOX_AUTH_URL", "https://apps.fortnox.se/oauth-v1/auth"),
     scope: optional(
       "FORTNOX_OAUTH_SCOPE",
-      "companyinformation supplierinvoice supplierinvoicefileconnection",
+      "companyinformation supplierinvoice fileconnection",
     ),
   },
   stripe: {

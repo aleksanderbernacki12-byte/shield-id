@@ -52,7 +52,7 @@ Utan Docker: `npm ci && npm run build && npm start` (Node ≥ 20.12).
 | `FORTNOX_TOKEN_URL` | produktions-URL | OAuth token-endpoint |
 | `FORTNOX_AUTH_URL` | produktions-URL | OAuth authorize-endpoint |
 | `FORTNOX_API_BASE_URL` | `https://api.fortnox.se/3` | REST-bas; pekas om för sandbox-röktester |
-| `FORTNOX_OAUTH_SCOPE` | `companyinformation supplierinvoice supplierinvoicefileconnection` | Scopes för `/fortnox/auth`. Alla tre måste vara aktiverade på appen i Developer Portal |
+| `FORTNOX_OAUTH_SCOPE` | `companyinformation supplierinvoice fileconnection` | Scopes för `/fortnox/auth`. Alla tre måste vara aktiverade på appen i Developer Portal |
 | `FORTNOX_OAUTH_TENANT_ID` | — | **Endast sandbox.** Sätt EJ i produktion (state-fallback kringgår CSRF-skyddet) |
 
 ### OpenAI / Twilio / Stripe
@@ -80,7 +80,7 @@ Utan Docker: `npm ci && npm run build && npm start` (Node ≥ 20.12).
    med eventen `checkout.session.completed`, `invoice.paid`,
    `customer.subscription.deleted`, `invoice.payment_failed`. Kopiera signing
    secret → `STRIPE_WEBHOOK_SECRET`.
-4. **Fortnox:** aktivera scopet `supplierinvoicefileconnection` på appen i
+4. **Fortnox:** aktivera scopet `fileconnection` på appen i
    Developer Portal. **Befintliga tenants måste köra om OAuth** (`/fortnox/auth`)
    för att få en token med det nya scopet (PDF-hämtningen 403:ar annars).
 5. **Webhook-registrering i Fortnox** mot `https://<BASE_URL>/webhooks/fortnox`
