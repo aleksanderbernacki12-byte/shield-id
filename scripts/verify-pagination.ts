@@ -44,9 +44,9 @@ async function rawGet(
 }
 
 async function resolveToken(): Promise<{ token: string; tenantId?: string }> {
-  const direct = process.env.FORTNOX_ACCESS_TOKEN?.trim();
-  if (direct) return { token: direct };
-
+  // SMOKE_TENANT_ID wins when explicitly set — it selects client mode (token from
+  // the DB + automatic refresh), which we want even if a (possibly stale)
+  // FORTNOX_ACCESS_TOKEN is present in .env.
   const tenantId = process.env.SMOKE_TENANT_ID?.trim();
   if (tenantId) {
     const integration = await findIntegration(tenantId, "fortnox");
@@ -58,8 +58,11 @@ async function resolveToken(): Promise<{ token: string; tenantId?: string }> {
     return { token: integration.access_token, tenantId };
   }
 
+  const direct = process.env.FORTNOX_ACCESS_TOKEN?.trim();
+  if (direct) return { token: direct };
+
   throw new Error(
-    "Set FORTNOX_ACCESS_TOKEN (quick mode) or SMOKE_TENANT_ID (client mode).",
+    "Set SMOKE_TENANT_ID (client mode) or FORTNOX_ACCESS_TOKEN (quick mode).",
   );
 }
 
@@ -88,21 +91,55 @@ function reportMetaInformation(body: unknown): void {
   }
 }
 
+// In client mode the stored access token may be expired; force the real client to
+// refresh (and persist) by making one cheap call, then re-read the fresh token from
+// the DB so the raw probes below also use a valid token.
+async function ensureFreshToken(
+  client: FortnoxApiClient,
+  tenantId: string,
+  stored: string,
+): Promise<string> {
+  try {
+    await client.listSupplierInvoicesPage({ tenantId, page: 1, limit: 1 });
+  } catch (err) {
+    console.warn(
+      "  ⚠️  Warm-up call failed (token refresh may have failed):",
+      err instanceof Error ? err.message : err,
+    );
+  }
+  const integration = await findIntegration(tenantId, "fortnox");
+  return integration?.access_token ?? stored;
+}
+
 async function main(): Promise<void> {
   const base = config.fortnox.apiBaseUrl;
   console.log(`Fortnox API base: ${base}`);
   if (base.includes("api.fortnox.se")) {
     console.warn(
-      "⚠️  Base URL still points at PRODUCTION. Set FORTNOX_API_BASE_URL to the sandbox base.",
+      "ℹ️  Base URL is api.fortnox.se (Fortnox serves test companies from the same host).",
     );
   }
 
-  const { token, tenantId } = await resolveToken();
+  const resolved = await resolveToken();
+  const tenantId = resolved.tenantId;
   console.log(
     tenantId
       ? `Mode: client (tenant ${tenantId})`
       : "Mode: quick (raw FORTNOX_ACCESS_TOKEN)",
   );
+
+  // The client is what runSyncJob / pollRecentChanges actually call; in client
+  // mode it refreshes the token transparently. Use it to mint a fresh token for
+  // the raw probes too.
+  const client = new FortnoxApiClient(config.fortnox);
+  let token = resolved.token;
+  if (tenantId) {
+    token = await ensureFreshToken(client, tenantId, resolved.token);
+  } else {
+    // Quick mode: no DB token to refresh; inject the raw token into the client.
+    type WithToken = { accessTokenFor(t: string): Promise<string> };
+    (client as unknown as WithToken).accessTokenFor = async () => token;
+  }
 
   // 1) Plain paginated list — confirm MetaInformation.@TotalPages structure/type.
   const page1 = await rawGet(base, "/supplierinvoices?page=1&limit=5", token);
@@ -116,25 +153,24 @@ async function main(): Promise<void> {
   const filtered = await rawGet(base, `/supplierinvoices?${params.toString()}`, token);
   console.log(`\nlastmodified value sent: "${since}"`);
   dump(`GET ${filtered.url} → ${filtered.status}`, filtered.body);
-  if (filtered.status >= 400) {
+  if (filtered.status === 400) {
     console.warn(
-      `  ❌ lastmodified filter REJECTED (${filtered.status}) — the param name/format needs adjusting in client.ts.`,
+      "  ❌ lastmodified filter REJECTED (400) — the param name/format needs adjusting in client.ts.",
     );
-  } else {
-    console.log("  ✅ lastmodified filter accepted (no 400).");
+  } else if (filtered.status === 401) {
+    console.warn(
+      "  ⚠️  401 unauthorized — token problem, NOT a filter problem (inconclusive).",
+    );
+  } else if (filtered.status >= 200 && filtered.status < 300) {
+    console.log("  ✅ lastmodified filter accepted (2xx, no 400).");
     reportMetaInformation(filtered.body);
+  } else {
+    console.warn(`  ⚠️  Unexpected status ${filtered.status}.`);
   }
 
   // 3) The REAL client method — verify our parsing of { rows, totalPages } matches
-  //    the live response (this is what runSyncJob / pollRecentChanges actually call).
-  const client = new FortnoxApiClient(config.fortnox);
+  //    the live response.
   const probeTenant = tenantId ?? "probe";
-  if (!tenantId) {
-    // Quick mode has no DB token; inject the raw token so the client can call out
-    // without a refresh. (Client mode goes through the real refresh path instead.)
-    type WithToken = { accessTokenFor(t: string): Promise<string> };
-    (client as unknown as WithToken).accessTokenFor = async () => token;
-  }
   const paged = await client.listSupplierInvoicesPage({
     tenantId: probeTenant,
     page: 1,
@@ -142,6 +178,7 @@ async function main(): Promise<void> {
   });
   dump("client.listSupplierInvoicesPage(page 1, limit 5) → parsed", {
     totalPages: paged.totalPages,
+    totalPagesType: typeof paged.totalPages,
     rowCount: paged.rows.length,
     firstRow: paged.rows[0],
   });
