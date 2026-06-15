@@ -5,6 +5,7 @@ import { logger } from "../lib/logger";
 import { setSubscriptionStatus } from "../db/queries";
 import { processPendingScans } from "../services/fortnox/retry-scan";
 import { processSubscriptionLifecycle } from "../services/fortnox/subscription-lifecycle";
+import { processSyncCheck } from "../services/fortnox/sync";
 import type { SubscriptionStatus } from "../types";
 
 export const internalRouter = Router();
@@ -58,6 +59,21 @@ internalRouter.get(
     }
   },
 );
+
+// Background scanning safety-net (triggered hourly by Railway Cron): resume hung
+// historical syncs from their last checkpoint, then poll active tenants for
+// invoices a dropped webhook may have missed.
+internalRouter.get("/jobs/sync-check", requireCronSecret, async (_req, res) => {
+  try {
+    const { resumed, polledTenants, analyzed } = await processSyncCheck();
+    return res
+      .status(200)
+      .json({ status: "ok", resumed, polledTenants, analyzed });
+  } catch (error) {
+    logger.error({ err: error }, "Cron sync-check failed");
+    return res.status(500).json({ error: "internal error" });
+  }
+});
 
 // Sets a tenant's subscription to a fixed target status from a billing webhook
 // or admin action. activate (→ 'subscribed') lifts a paused tenant and resumes

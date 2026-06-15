@@ -1,9 +1,22 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { Router } from "express";
+import express, { Router } from "express";
 import { config } from "../lib/config";
 import { logger } from "../lib/logger";
-import { upsertIntegrationTokens } from "../db/queries";
+import { verifyFortnoxSignature } from "../lib/crypto";
+import { adaptFortnoxSupplierInvoice } from "../adapters/fortnox";
+import {
+  findTenantByOrgNumber,
+  setInvoiceAnalysisStatus,
+  upsertFortnoxInvoice,
+  upsertIntegrationTokens,
+} from "../db/queries";
+import { getFortnoxClient } from "../services/fortnox";
+import { analyzeAndPersist } from "../services/fortnox/pipeline";
+import {
+  enqueueHistoricalSync,
+  hashRawSupplierInvoice,
+} from "../services/fortnox/sync";
 import { runHistoricalScan } from "../services/fortnox/historical";
 
 export const fortnoxRouter = Router();
@@ -196,9 +209,12 @@ fortnoxRouter.get("/callback", async (req, res) => {
     // flow with a success status (Zero-UI: never render raw JSON at the user).
     res.redirect(onboardingRedirectUrl("success"));
 
-    // Fire-and-forget the "aha-moment" scan. runHistoricalScan swallows its own
-    // errors, so this detached promise can never produce an unhandled rejection.
+    // Fire-and-forget the "aha-moment" scan (quick vendor-count tier estimate)
+    // and the deep historical sync (paginated 90-day backfill + analysis). Both
+    // swallow their own errors, so these detached promises can never produce an
+    // unhandled rejection.
     void runHistoricalScan(tenantId);
+    void enqueueHistoricalSync(tenantId);
   } catch (error) {
     logger.error({ err: error }, "Fortnox OAuth callback failed");
     console.error("Fortnox OAuth callback failed:", error);
@@ -209,3 +225,85 @@ fortnoxRouter.get("/callback", async (req, res) => {
     }
   }
 });
+
+// Notification-style webhook matching how Fortnox actually pushes: a small
+// reference (org number + the changed invoice's GivenNumber), not the full
+// invoice. We fetch the invoice by id and run the shared pipeline immediately for
+// the fastest UX. The exact notification field names are tunable against live
+// Fortnox; org-number routing mirrors the legacy webhook. express.raw is applied
+// per-route so the signature is verified over the exact bytes Fortnox signed.
+interface SupplierInvoiceNotification {
+  tenantOrgNumber: string;
+  givenNumber: string;
+}
+
+fortnoxRouter.post(
+  "/webhooks/supplier-invoices",
+  express.raw({ type: "*/*" }),
+  async (req, res) => {
+    try {
+      const rawBody = req.body as Buffer;
+      const signature =
+        req.header("X-Fortnox-Signature") ?? req.header("X-Request-Signature");
+      if (
+        config.requireWebhookSignature &&
+        !verifyFortnoxSignature(
+          rawBody.toString("utf8"),
+          signature,
+          config.fortnox.webhookSecret,
+        )
+      ) {
+        logger.warn(
+          "Rejected Fortnox supplier-invoice webhook: invalid signature",
+        );
+        return res.status(401).json({ error: "invalid signature" });
+      }
+
+      const notification = JSON.parse(
+        rawBody.toString("utf8"),
+      ) as SupplierInvoiceNotification;
+
+      if (!notification.givenNumber) {
+        return res.status(400).json({ error: "missing givenNumber" });
+      }
+      const tenant = await findTenantByOrgNumber(notification.tenantOrgNumber);
+      if (!tenant) {
+        logger.warn(
+          { orgNumber: notification.tenantOrgNumber },
+          "Unknown tenant for supplier-invoice webhook",
+        );
+        return res.status(404).json({ error: "unknown tenant" });
+      }
+
+      // Fetch the full invoice, record it in the ledger, then analyze. The hash
+      // gate makes a re-delivered notification a no-op (cached audit), and a real
+      // change re-scores the existing audit.
+      const raw = await getFortnoxClient().getSupplierInvoiceRaw({
+        tenantId: tenant.id,
+        givenNumber: notification.givenNumber,
+      });
+      const { changed } = await upsertFortnoxInvoice({
+        tenantId: tenant.id,
+        givenNumber: notification.givenNumber,
+        invoiceHash: hashRawSupplierInvoice(raw),
+      });
+      const invoice = adaptFortnoxSupplierInvoice(raw, tenant.id);
+      const outcome = await analyzeAndPersist(invoice, tenant, {
+        reanalyze: changed,
+      });
+
+      if (outcome.status !== "paused") {
+        await setInvoiceAnalysisStatus(
+          tenant.id,
+          notification.givenNumber,
+          outcome.riskLevel === "GREEN" ? "clean" : "flagged",
+        );
+      }
+
+      return res.status(200).json({ status: "ok", outcome: outcome.status });
+    } catch (error) {
+      logger.error({ err: error }, "Supplier-invoice webhook failed");
+      return res.status(500).json({ error: "internal error" });
+    }
+  },
+);

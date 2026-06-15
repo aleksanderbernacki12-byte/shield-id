@@ -1,0 +1,229 @@
+import { logger } from "../../lib/logger";
+import { findCachedAudit } from "../../lib/idempotency";
+import { analyzeInvoice } from "../../core/detection/engine";
+import { buildMagicLinkUrl, generateMagicLink } from "../../lib/magic-link";
+import { extractPdfMetadata } from "../../lib/pdf-extractor";
+import { getFortnoxClient } from "./index";
+import { getSmsProvider } from "../sms";
+import {
+  bumpDetectedVendorCount,
+  findIntegration,
+  insertInvoiceAudit,
+  recordBankAccount,
+  recordPdfFingerprint,
+  setMagicLink,
+  updateInvoiceAuditAnalysis,
+  upsertVendor,
+} from "../../db/queries";
+import type {
+  DetectionResult,
+  RiskLevel,
+  TenantRow,
+  UniversalInvoice,
+} from "../../types";
+
+const SOFT_LOCK_STATUS = "Ej klar";
+const FORTNOX_PLATFORM = "fortnox";
+
+// What the shared pipeline did with an invoice, so each caller (webhook routes,
+// background sync) can shape its own response/logging.
+export type PipelineOutcome =
+  | { status: "paused" }
+  | { status: "cached"; riskLevel: RiskLevel; auditId: string }
+  | { status: "duplicate"; riskLevel: RiskLevel }
+  | {
+      status: "analyzed";
+      riskLevel: RiskLevel;
+      auditId: string;
+      reanalyzed: boolean;
+    };
+
+// GREEN: nothing. YELLOW: silent comment. RED: soft-lock + magic-link SMS.
+async function applySideEffects(
+  result: DetectionResult,
+  invoice: UniversalInvoice,
+  tenant: TenantRow,
+  auditId: string,
+): Promise<void> {
+  const fortnox = getFortnoxClient();
+
+  if (result.riskLevel === "RED") {
+    await fortnox.setInvoiceStatus({
+      tenantId: tenant.id,
+      externalInvoiceId: invoice.externalInvoiceId,
+      status: SOFT_LOCK_STATUS,
+    });
+
+    const link = generateMagicLink();
+    await setMagicLink(auditId, link.tokenHash, link.expiresAt);
+
+    await getSmsProvider().sendSms({
+      to: tenant.admin_phone,
+      body:
+        `Shield-ID: Misstänkt faktura från ${invoice.vendor.name} ` +
+        `(${invoice.amount} ${invoice.currency}) har låsts. Granska: ${buildMagicLinkUrl(link.token)}`,
+    });
+    return;
+  }
+
+  if (result.riskLevel === "YELLOW") {
+    await fortnox.addInvoiceComment({
+      tenantId: tenant.id,
+      externalInvoiceId: invoice.externalInvoiceId,
+      comment: `Shield-ID: ${result.reasoning}`,
+    });
+  }
+}
+
+// Best-effort PDF metadata enrichment. The PDF is the authoritative Creator/
+// Producer source; the JSON fields are the fallback when download/parse fails.
+async function enrichWithPdf(
+  invoice: UniversalInvoice,
+  tenantId: string,
+): Promise<UniversalInvoice> {
+  try {
+    const pdfBuffer = await getFortnoxClient().getInvoicePdf({
+      tenantId,
+      externalInvoiceId: invoice.externalInvoiceId,
+    });
+    const extracted = await extractPdfMetadata(pdfBuffer);
+    if (extracted.creator ?? extracted.producer) {
+      return { ...invoice, pdfMetadata: extracted };
+    }
+  } catch (err) {
+    logger.warn(
+      { err, externalInvoiceId: invoice.externalInvoiceId },
+      "PDF metadata extraction failed, proceeding with JSON fallback",
+    );
+  }
+  return invoice;
+}
+
+// Append-only history for future comparisons: a changed account is recorded as
+// suspicious until an admin approves it via the magic link.
+async function recordHistory(
+  invoice: UniversalInvoice,
+  tenantId: string,
+  vendorId: string,
+  result: DetectionResult,
+): Promise<void> {
+  await recordBankAccount({
+    tenantId,
+    vendorId,
+    accountType: invoice.bankAccount.type,
+    accountNumber: invoice.bankAccount.number,
+    trustLevel: result.signals.bankAccountChanged ? "suspicious" : "trusted",
+  });
+  if (invoice.pdfMetadata) {
+    await recordPdfFingerprint({
+      tenantId,
+      vendorId,
+      creator: invoice.pdfMetadata.creator,
+      producer: invoice.pdfMetadata.producer,
+      layoutHash: invoice.pdfMetadata.layoutHash,
+    });
+  }
+}
+
+/**
+ * The single analysis pipeline shared by the legacy webhook, the notification
+ * webhook, and the background sync. Order matches the original webhook exactly so
+ * existing behavior (and tests) are preserved:
+ *   1. Idempotency first (CLAUDE.md §8) — a cached invoice short-circuits, never
+ *      consulting the integration. `reanalyze` bypasses this so a content change
+ *      detected by the sync ledger can re-score the invoice.
+ *   2. Paused gate — a paused tenant is processed no further.
+ *   3. Vendor upsert → PDF enrich → analyze → audit (insert, or UPDATE on a
+ *      re-analysis) → vendor-count bump → append history → side effects.
+ */
+export async function analyzeAndPersist(
+  invoice: UniversalInvoice,
+  tenant: TenantRow,
+  opts: { reanalyze?: boolean } = {},
+): Promise<PipelineOutcome> {
+  const cached = await findCachedAudit(tenant.id, invoice.externalInvoiceId);
+  if (cached && !opts.reanalyze) {
+    return {
+      status: "cached",
+      riskLevel: cached.risk_level,
+      auditId: cached.id,
+    };
+  }
+
+  const integration = await findIntegration(tenant.id, FORTNOX_PLATFORM);
+  if (integration?.subscription_status === "paused") {
+    logger.info(
+      { tenantId: tenant.id, externalInvoiceId: invoice.externalInvoiceId },
+      "Skipping invoice for paused tenant",
+    );
+    return { status: "paused" };
+  }
+
+  const { vendor, created } = await upsertVendor({
+    tenantId: tenant.id,
+    externalVendorId: invoice.vendor.externalVendorId,
+    name: invoice.vendor.name,
+    orgNumber: invoice.vendor.orgNumber,
+  });
+
+  const enrichedInvoice = await enrichWithPdf(invoice, tenant.id);
+  const result = await analyzeInvoice(enrichedInvoice, vendor.id);
+
+  // Re-analysis of a changed invoice: UPDATE the existing audit in place (never
+  // DELETE — stays within the append-only invariant), re-record history, and
+  // re-apply side effects so a newly-RED invoice is soft-locked + notified.
+  if (cached && opts.reanalyze) {
+    await updateInvoiceAuditAnalysis(
+      tenant.id,
+      enrichedInvoice.externalInvoiceId,
+      {
+        riskLevel: result.riskLevel,
+        aiRiskScore: result.aiRiskScore,
+        aiReasoning: result.reasoning,
+        amount: enrichedInvoice.amount,
+        currency: enrichedInvoice.currency,
+        layoutHash: enrichedInvoice.pdfMetadata?.layoutHash ?? null,
+        rawPayload: enrichedInvoice.rawPayload,
+      },
+    );
+    await recordHistory(enrichedInvoice, tenant.id, vendor.id, result);
+    await applySideEffects(result, enrichedInvoice, tenant, cached.id);
+    return {
+      status: "analyzed",
+      riskLevel: result.riskLevel,
+      auditId: cached.id,
+      reanalyzed: true,
+    };
+  }
+
+  const { audit, duplicate } = await insertInvoiceAudit({
+    tenantId: tenant.id,
+    vendorId: vendor.id,
+    externalInvoiceId: enrichedInvoice.externalInvoiceId,
+    riskLevel: result.riskLevel,
+    aiRiskScore: result.aiRiskScore,
+    aiReasoning: result.reasoning,
+    amount: enrichedInvoice.amount,
+    currency: enrichedInvoice.currency,
+    layoutHash: enrichedInvoice.pdfMetadata?.layoutHash ?? null,
+    rawPayload: enrichedInvoice.rawPayload,
+  });
+
+  // Lost the concurrent-duplicate race — the winner owns the side effects.
+  if (duplicate || !audit) {
+    return { status: "duplicate", riskLevel: result.riskLevel };
+  }
+
+  if (created) {
+    await bumpDetectedVendorCount(tenant.id, FORTNOX_PLATFORM);
+  }
+  await recordHistory(enrichedInvoice, tenant.id, vendor.id, result);
+  await applySideEffects(result, enrichedInvoice, tenant, audit.id);
+
+  return {
+    status: "analyzed",
+    riskLevel: result.riskLevel,
+    auditId: audit.id,
+    reanalyzed: false,
+  };
+}

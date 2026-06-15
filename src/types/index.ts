@@ -135,6 +135,23 @@ export interface FortnoxClient {
     tenantId: string;
     limit: number;
   }): Promise<FortnoxSupplierInvoiceSummary[]>;
+  /**
+   * One page of supplier invoices for the background sync. `fromDate` bounds the
+   * historical backfill; `lastModified` polls only invoices changed since a
+   * watermark. Returns the rows plus the total page count from MetaInformation.
+   */
+  listSupplierInvoicesPage(input: {
+    tenantId: string;
+    page: number;
+    limit: number;
+    fromDate?: string;
+    lastModified?: string;
+  }): Promise<FortnoxSupplierInvoicePage>;
+  /** Full single supplier invoice (vs getInvoice which returns only status). */
+  getSupplierInvoiceRaw(input: {
+    tenantId: string;
+    givenNumber: string;
+  }): Promise<FortnoxSupplierInvoice>;
 }
 
 /** Minimal supplier-invoice shape returned by the Fortnox list endpoint. */
@@ -142,6 +159,18 @@ export interface FortnoxSupplierInvoiceSummary {
   givenNumber: string;
   /** External vendor identifier (Fortnox SupplierNumber); unique-vendor key. */
   supplierNumber: string;
+  /** Change-detection fields available in the list row (no detail fetch needed). */
+  total?: number;
+  balance?: number;
+  currency?: string;
+  dueDate?: string;
+  /** Fortnox last-modified timestamp, when the list row exposes one. */
+  lastModified?: string;
+}
+
+export interface FortnoxSupplierInvoicePage {
+  rows: FortnoxSupplierInvoiceSummary[];
+  totalPages: number;
 }
 
 // ─── Fortnox inbound payloads ─────────────────────────────────────────────────
@@ -214,6 +243,38 @@ export interface VendorRow {
   name: string;
   org_number: string | null;
   created_at: string;
+}
+
+// ─── background sync engine ─────────────────────────────────────────────────────
+export type FortnoxSyncJobStatus =
+  | "pending"
+  | "processing"
+  | "completed"
+  | "failed";
+
+export interface FortnoxSyncJobRow {
+  id: string;
+  tenant_id: string;
+  status: FortnoxSyncJobStatus;
+  current_page: number;
+  total_pages: number | null;
+  error_message: string | null;
+  started_at: string | null;
+  updated_at: string;
+  created_at: string;
+}
+
+export type FortnoxInvoiceAnalysisStatus = "pending" | "clean" | "flagged";
+
+export interface FortnoxInvoiceRow {
+  id: string;
+  tenant_id: string;
+  fortnox_given_number: string;
+  fortnox_updated_at: string | null;
+  invoice_hash: string;
+  analysis_status: FortnoxInvoiceAnalysisStatus;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface VendorBankAccountRow {

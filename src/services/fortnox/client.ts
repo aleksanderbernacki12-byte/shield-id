@@ -3,6 +3,8 @@ import type {
   FortnoxComment,
   FortnoxInvoiceState,
   FortnoxStatusUpdate,
+  FortnoxSupplierInvoice,
+  FortnoxSupplierInvoicePage,
   FortnoxSupplierInvoiceSummary,
 } from "../../types";
 import type { FortnoxConfig } from "../../lib/config";
@@ -253,6 +255,76 @@ export class FortnoxApiClient implements FortnoxClient {
         givenNumber: row.GivenNumber ?? "",
         supplierNumber: row.SupplierNumber as string,
       }));
+  }
+
+  // One page of the supplier-invoice list for the background sync. `fromdate`
+  // bounds the historical backfill; `lastmodified` polls only invoices changed
+  // since a watermark. The list row carries enough fields (Total/Balance/Currency/
+  // DueDate) to compute the change-detection hash without a per-invoice detail
+  // fetch. Exact filter param names are tunable against the live sandbox.
+  async listSupplierInvoicesPage(input: {
+    tenantId: string;
+    page: number;
+    limit: number;
+    fromDate?: string;
+    lastModified?: string;
+  }): Promise<FortnoxSupplierInvoicePage> {
+    const params = new URLSearchParams({
+      page: String(input.page),
+      limit: String(input.limit),
+    });
+    if (input.fromDate) params.set("fromdate", input.fromDate);
+    if (input.lastModified) params.set("lastmodified", input.lastModified);
+
+    const response = await this.request(
+      input.tenantId,
+      `/supplierinvoices?${params.toString()}`,
+      { method: "GET" },
+    );
+    const json = (await response.json()) as {
+      SupplierInvoices?: {
+        GivenNumber?: string;
+        SupplierNumber?: string;
+        Total?: number;
+        Balance?: number;
+        Currency?: string;
+        DueDate?: string;
+      }[];
+      MetaInformation?: { "@TotalPages"?: number };
+    };
+    const rows: FortnoxSupplierInvoiceSummary[] = (json.SupplierInvoices ?? [])
+      .filter((row) => Boolean(row.SupplierNumber))
+      .map((row) => ({
+        givenNumber: row.GivenNumber ?? "",
+        supplierNumber: row.SupplierNumber as string,
+        total: row.Total,
+        balance: row.Balance,
+        currency: row.Currency,
+        dueDate: row.DueDate,
+      }));
+    return { rows, totalPages: json.MetaInformation?.["@TotalPages"] ?? 1 };
+  }
+
+  // Full single supplier invoice (the analyzable detail), unlike getInvoice which
+  // returns only the status marker.
+  async getSupplierInvoiceRaw(input: {
+    tenantId: string;
+    givenNumber: string;
+  }): Promise<FortnoxSupplierInvoice> {
+    const response = await this.request(
+      input.tenantId,
+      `/supplierinvoices/${input.givenNumber}`,
+      { method: "GET" },
+    );
+    const json = (await response.json()) as {
+      SupplierInvoice?: FortnoxSupplierInvoice;
+    };
+    if (!json.SupplierInvoice) {
+      throw new Error(
+        `Fortnox supplier invoice ${input.givenNumber} not found for tenant ${input.tenantId}`,
+      );
+    }
+    return json.SupplierInvoice;
   }
 
   async getInvoice(input: {

@@ -28,13 +28,16 @@ function resolveBankAccount(
   throw new Error(`Fortnox invoice ${inv.GivenNumber} has no bank account`);
 }
 
-// Translates a raw Fortnox payload into the standardized UniversalInvoice the
+// Translates a single Fortnox SupplierInvoice object (as returned by the REST API
+// or carried inside a webhook payload) into the standardized UniversalInvoice the
 // core engine operates on. The engine must never see this raw shape (CLAUDE.md §4).
-export function adaptFortnoxInvoice(
-  payload: FortnoxWebhookPayload,
+// `rawPayload` is what gets retained on the audit row — the caller passes the full
+// envelope it received (the webhook payload, or the invoice object itself).
+export function adaptFortnoxSupplierInvoice(
+  inv: FortnoxSupplierInvoice,
   tenantId: string,
+  rawPayload: unknown = inv,
 ): UniversalInvoice {
-  const inv = payload.supplierInvoice;
   const hasPdfMetadata = Boolean(inv.PdfCreator || inv.PdfProducer);
 
   return {
@@ -53,6 +56,19 @@ export function adaptFortnoxInvoice(
     pdfMetadata: hasPdfMetadata
       ? { creator: inv.PdfCreator, producer: inv.PdfProducer }
       : undefined,
-    rawPayload: payload,
+    rawPayload,
   };
+}
+
+// Webhook entry point: unwraps the payload and retains the whole envelope on the
+// audit row. Delegates the field mapping to adaptFortnoxSupplierInvoice.
+export function adaptFortnoxInvoice(
+  payload: FortnoxWebhookPayload,
+  tenantId: string,
+): UniversalInvoice {
+  return adaptFortnoxSupplierInvoice(
+    payload.supplierInvoice,
+    tenantId,
+    payload,
+  );
 }

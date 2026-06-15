@@ -3,6 +3,8 @@ import type {
   FortnoxComment,
   FortnoxInvoiceState,
   FortnoxStatusUpdate,
+  FortnoxSupplierInvoice,
+  FortnoxSupplierInvoicePage,
   FortnoxSupplierInvoiceSummary,
 } from "../../types";
 import { logger } from "../../lib/logger";
@@ -55,5 +57,26 @@ export class MockFortnoxClient implements FortnoxClient {
   }): Promise<FortnoxSupplierInvoiceSummary[]> {
     // Sandbox: no historical invoices. Tests stub this method directly.
     return [];
+  }
+
+  async listSupplierInvoicesPage(_input: {
+    tenantId: string;
+    page: number;
+    limit: number;
+    fromDate?: string;
+    lastModified?: string;
+  }): Promise<FortnoxSupplierInvoicePage> {
+    // Sandbox: empty page. Tests stub this method directly.
+    return { rows: [], totalPages: 0 };
+  }
+
+  async getSupplierInvoiceRaw(input: {
+    tenantId: string;
+    givenNumber: string;
+  }): Promise<FortnoxSupplierInvoice> {
+    // Never reached in the mock (the list above is empty); tests stub directly.
+    throw new Error(
+      `[mock fortnox] getSupplierInvoiceRaw not available (${input.givenNumber})`,
+    );
   }
 }

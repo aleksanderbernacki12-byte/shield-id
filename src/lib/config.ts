@@ -43,6 +43,17 @@ export interface StripeConfig {
   webhookSecret: string;
 }
 
+export interface SyncConfig {
+  // How far back the historical backfill reaches.
+  historicalDays: number;
+  // Supplier invoices fetched per page.
+  pageSize: number;
+  // Proactive delay between Fortnox calls to stay under rate limits.
+  throttleMs: number;
+  // A processing job idle longer than this is treated as crashed and resumed.
+  stuckMinutes: number;
+}
+
 export interface AppConfig {
   nodeEnv: string;
   port: number;
@@ -58,6 +69,7 @@ export interface AppConfig {
   twilio: TwilioConfig;
   fortnox: FortnoxConfig;
   stripe: StripeConfig;
+  sync: SyncConfig;
   magicLinkSecret: string;
   cronSecret: string;
 }
@@ -125,6 +137,12 @@ export const config: AppConfig = {
   stripe: {
     secretKey: optional("STRIPE_SECRET_KEY"),
     webhookSecret: optional("STRIPE_WEBHOOK_SECRET"),
+  },
+  sync: {
+    historicalDays: Number.parseInt(optional("HISTORICAL_SYNC_DAYS", "90"), 10),
+    pageSize: Number.parseInt(optional("SYNC_PAGE_SIZE", "100"), 10),
+    throttleMs: Number.parseInt(optional("SYNC_THROTTLE_MS", "200"), 10),
+    stuckMinutes: Number.parseInt(optional("SYNC_STUCK_MINUTES", "10"), 10),
   },
   magicLinkSecret: required("MAGIC_LINK_SECRET"),
   cronSecret: optional("CRON_SECRET"),

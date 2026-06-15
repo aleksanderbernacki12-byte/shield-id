@@ -13,6 +13,8 @@ import type {
   TrustLevel,
   SubscriptionTier,
   SubscriptionStatus,
+  FortnoxSyncJobRow,
+  FortnoxInvoiceAnalysisStatus,
 } from "../types";
 
 // ─── tenants ──────────────────────────────────────────────────────────────────
@@ -23,6 +25,16 @@ export async function findTenantByOrgNumber(
     .from("tenants")
     .select("*")
     .eq("org_number", orgNumber)
+    .maybeSingle();
+  if (error) throw error;
+  return (data as TenantRow | null) ?? null;
+}
+
+export async function findTenantById(id: string): Promise<TenantRow | null> {
+  const { data, error } = await supabase
+    .from("tenants")
+    .select("*")
+    .eq("id", id)
     .maybeSingle();
   if (error) throw error;
   return (data as TenantRow | null) ?? null;
@@ -384,6 +396,184 @@ export async function updateBillingByStripeRef(
   return (data as { id: string }[] | null)?.length ?? 0;
 }
 
+// ─── background sync engine ─────────────────────────────────────────────────────
+// Integrations eligible for the continuous poll: not paused. Returns tenant ids.
+export async function listActiveScanTenants(): Promise<string[]> {
+  const { data, error } = await supabase
+    .from("platform_integrations")
+    .select("tenant_id")
+    .eq("platform", "fortnox")
+    .in("subscription_status", ["trial", "grace", "subscribed"]);
+  if (error) throw error;
+  return ((data as { tenant_id: string }[] | null) ?? []).map(
+    (row) => row.tenant_id,
+  );
+}
+
+// Enqueues a historical-sync job. The partial unique index
+// (tenant_id WHERE status IN pending/processing) makes this idempotent: a second
+// enqueue while one is active loses the insert and returns null.
+export async function enqueueSyncJob(
+  tenantId: string,
+): Promise<FortnoxSyncJobRow | null> {
+  const { data, error } = await supabase
+    .from("fortnox_sync_jobs")
+    .insert({ tenant_id: tenantId, status: "pending" })
+    .select()
+    .single();
+  if (error) {
+    if (error.code === UNIQUE_VIOLATION) return null;
+    throw error;
+  }
+  return data as FortnoxSyncJobRow;
+}
+
+export async function markSyncJobProcessing(jobId: string): Promise<void> {
+  const now = new Date().toISOString();
+  const { error } = await supabase
+    .from("fortnox_sync_jobs")
+    .update({ status: "processing", started_at: now, updated_at: now })
+    .eq("id", jobId);
+  if (error) throw error;
+}
+
+// Checkpoints progress after each page so a restart resumes instead of restarting.
+export async function updateSyncJobProgress(
+  jobId: string,
+  progress: { currentPage: number; totalPages?: number | null },
+): Promise<void> {
+  const patch: Record<string, unknown> = {
+    current_page: progress.currentPage,
+    updated_at: new Date().toISOString(),
+  };
+  if (progress.totalPages !== undefined)
+    patch.total_pages = progress.totalPages;
+  const { error } = await supabase
+    .from("fortnox_sync_jobs")
+    .update(patch)
+    .eq("id", jobId);
+  if (error) throw error;
+}
+
+export async function markSyncJobCompleted(jobId: string): Promise<void> {
+  const { error } = await supabase
+    .from("fortnox_sync_jobs")
+    .update({ status: "completed", updated_at: new Date().toISOString() })
+    .eq("id", jobId);
+  if (error) throw error;
+}
+
+export async function markSyncJobFailed(
+  jobId: string,
+  message: string,
+): Promise<void> {
+  const { error } = await supabase
+    .from("fortnox_sync_jobs")
+    .update({
+      status: "failed",
+      error_message: message.slice(0, 2000),
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", jobId);
+  if (error) throw error;
+}
+
+// Resumable work for the cron safety-net: pending jobs, plus processing jobs whose
+// last checkpoint is older than the stale cutoff (the worker likely died).
+export async function getResumableSyncJobs(
+  stuckBeforeIso: string,
+): Promise<FortnoxSyncJobRow[]> {
+  const { data, error } = await supabase
+    .from("fortnox_sync_jobs")
+    .select("*")
+    .or(
+      `status.eq.pending,and(status.eq.processing,updated_at.lt.${stuckBeforeIso})`,
+    );
+  if (error) throw error;
+  return (data as FortnoxSyncJobRow[] | null) ?? [];
+}
+
+// Upserts the per-invoice sync ledger row, comparing invoice_hash to report
+// whether this is a new invoice (`created`) or a content change (`changed`) — the
+// signal that gates (re)analysis. An insert race resolves to "already known".
+export async function upsertFortnoxInvoice(input: {
+  tenantId: string;
+  givenNumber: string;
+  invoiceHash: string;
+  fortnoxUpdatedAt?: string | null;
+}): Promise<{ created: boolean; changed: boolean }> {
+  const { data: existing, error: selectError } = await supabase
+    .from("fortnox_invoices")
+    .select("id, invoice_hash")
+    .eq("tenant_id", input.tenantId)
+    .eq("fortnox_given_number", input.givenNumber)
+    .maybeSingle();
+  if (selectError) throw selectError;
+
+  if (!existing) {
+    const { error } = await supabase.from("fortnox_invoices").insert({
+      tenant_id: input.tenantId,
+      fortnox_given_number: input.givenNumber,
+      invoice_hash: input.invoiceHash,
+      fortnox_updated_at: input.fortnoxUpdatedAt ?? null,
+    });
+    if (error) {
+      if (error.code === UNIQUE_VIOLATION)
+        return { created: false, changed: false };
+      throw error;
+    }
+    return { created: true, changed: false };
+  }
+
+  const changed =
+    (existing as { invoice_hash: string }).invoice_hash !== input.invoiceHash;
+  if (changed) {
+    const { error } = await supabase
+      .from("fortnox_invoices")
+      .update({
+        invoice_hash: input.invoiceHash,
+        fortnox_updated_at: input.fortnoxUpdatedAt ?? null,
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", (existing as { id: string }).id);
+    if (error) throw error;
+  }
+  return { created: false, changed };
+}
+
+export async function setInvoiceAnalysisStatus(
+  tenantId: string,
+  givenNumber: string,
+  status: FortnoxInvoiceAnalysisStatus,
+): Promise<void> {
+  const { error } = await supabase
+    .from("fortnox_invoices")
+    .update({ analysis_status: status, updated_at: new Date().toISOString() })
+    .eq("tenant_id", tenantId)
+    .eq("fortnox_given_number", givenNumber);
+  if (error) throw error;
+}
+
+// Poll watermark: the newest Fortnox last-modified we've recorded for a tenant,
+// so the continuous poll only re-fetches genuinely newer invoices.
+export async function getSyncWatermark(
+  tenantId: string,
+): Promise<string | null> {
+  const { data, error } = await supabase
+    .from("fortnox_invoices")
+    .select("fortnox_updated_at")
+    .eq("tenant_id", tenantId)
+    .not("fortnox_updated_at", "is", null)
+    .order("fortnox_updated_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (error) throw error;
+  return (
+    (data as { fortnox_updated_at: string | null } | null)
+      ?.fortnox_updated_at ?? null
+  );
+}
+
 // ─── vendors (append-only) ─────────────────────────────────────────────────────
 export async function findVendor(
   tenantId: string,
@@ -712,6 +902,39 @@ export async function updateInvoiceAuditStatus(
     .from("invoice_audits")
     .update({ status })
     .eq("id", id);
+  if (error) throw error;
+}
+
+// Re-analysis of a changed invoice: overwrite the existing audit's risk fields in
+// place (UPDATE, never DELETE — preserves the append-only invariant). Keyed by the
+// idempotency pair so it targets the one audit row per invoice. The pending/
+// approved/blocked workflow `status` is intentionally left untouched.
+export async function updateInvoiceAuditAnalysis(
+  tenantId: string,
+  externalInvoiceId: string,
+  fields: {
+    riskLevel: InvoiceAuditRow["risk_level"];
+    aiRiskScore: number | null;
+    aiReasoning: string | null;
+    amount: number | null;
+    currency: string | null;
+    layoutHash: string | null;
+    rawPayload: unknown;
+  },
+): Promise<void> {
+  const { error } = await supabase
+    .from("invoice_audits")
+    .update({
+      risk_level: fields.riskLevel,
+      ai_risk_score: fields.aiRiskScore,
+      ai_reasoning: fields.aiReasoning,
+      amount: fields.amount,
+      currency: fields.currency,
+      layout_hash: fields.layoutHash,
+      raw_payload: fields.rawPayload,
+    })
+    .eq("tenant_id", tenantId)
+    .eq("external_invoice_id", externalInvoiceId);
   if (error) throw error;
 }
 
