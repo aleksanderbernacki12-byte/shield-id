@@ -47,9 +47,9 @@ export interface AppConfig {
   nodeEnv: string;
   port: number;
   baseUrl: string;
-  // Where to send the user's browser after an OAuth flow ends without a usable
-  // result (cancelled/declined/error). Points at the app's onboarding/settings
-  // page or a mobile deep link; defaults to baseUrl when unset.
+  // Where to send the user's browser after an OAuth flow ends (success or
+  // cancelled/declined/error). Points at the app's onboarding/settings page or a
+  // mobile deep link; defaults to this backend's own /onboarding result view.
   appOnboardingUrl: string;
   useRealApis: boolean;
   requireWebhookSignature: boolean;
@@ -82,7 +82,7 @@ export const config: AppConfig = {
   nodeEnv: optional("NODE_ENV", "development"),
   port,
   baseUrl,
-  appOnboardingUrl: optional("APP_ONBOARDING_URL", baseUrl),
+  appOnboardingUrl: optional("APP_ONBOARDING_URL", `${baseUrl}/onboarding`),
   useRealApis: optional("USE_REAL_APIS", "false") === "true",
   // Default ON: unsigned webhooks are rejected unless explicitly disabled for local dev.
   requireWebhookSignature:

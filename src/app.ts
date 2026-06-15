@@ -3,6 +3,7 @@ import { webhookRouter } from "./routes/webhook";
 import { stripeWebhookRouter } from "./routes/stripe-webhook";
 import { verifyRouter } from "./routes/verify";
 import { fortnoxRouter } from "./routes/fortnox";
+import { onboardingRouter } from "./routes/onboarding";
 import { internalRouter } from "./routes/internal";
 
 const app = express();
@@ -13,6 +14,7 @@ app.use("/webhooks/stripe", express.raw({ type: "*/*" }), stripeWebhookRouter);
 app.use("/webhooks", express.raw({ type: "*/*" }), webhookRouter);
 app.use("/verify", express.urlencoded({ extended: false }), verifyRouter);
 app.use("/fortnox", fortnoxRouter);
+app.use("/onboarding", onboardingRouter);
 app.use("/internal", internalRouter);
 
 app.get("/health", (_req, res) => {
