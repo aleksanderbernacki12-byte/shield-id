@@ -47,6 +47,10 @@ export interface AppConfig {
   nodeEnv: string;
   port: number;
   baseUrl: string;
+  // Where to send the user's browser after an OAuth flow ends without a usable
+  // result (cancelled/declined/error). Points at the app's onboarding/settings
+  // page or a mobile deep link; defaults to baseUrl when unset.
+  appOnboardingUrl: string;
   useRealApis: boolean;
   requireWebhookSignature: boolean;
   supabase: SupabaseConfig;
@@ -72,11 +76,13 @@ function optional(name: string, fallback = ""): string {
 }
 
 const port = Number.parseInt(optional("PORT", "3000"), 10);
+const baseUrl = optional("BASE_URL", `http://localhost:${port}`);
 
 export const config: AppConfig = {
   nodeEnv: optional("NODE_ENV", "development"),
   port,
-  baseUrl: optional("BASE_URL", `http://localhost:${port}`),
+  baseUrl,
+  appOnboardingUrl: optional("APP_ONBOARDING_URL", baseUrl),
   useRealApis: optional("USE_REAL_APIS", "false") === "true",
   // Default ON: unsigned webhooks are rejected unless explicitly disabled for local dev.
   requireWebhookSignature:
@@ -103,11 +109,14 @@ export const config: AppConfig = {
       "FORTNOX_TOKEN_URL",
       "https://apps.fortnox.se/oauth-v1/token",
     ),
-    apiBaseUrl: optional("FORTNOX_API_BASE_URL", "https://api.fortnox.se/3").replace(
-      /\/+$/,
-      "",
+    apiBaseUrl: optional(
+      "FORTNOX_API_BASE_URL",
+      "https://api.fortnox.se/3",
+    ).replace(/\/+$/, ""),
+    authUrl: optional(
+      "FORTNOX_AUTH_URL",
+      "https://apps.fortnox.se/oauth-v1/auth",
     ),
-    authUrl: optional("FORTNOX_AUTH_URL", "https://apps.fortnox.se/oauth-v1/auth"),
     scope: optional(
       "FORTNOX_OAUTH_SCOPE",
       "companyinformation supplierinvoice connectfile",

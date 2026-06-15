@@ -29,6 +29,22 @@ interface FortnoxTokenResponse {
   expires_in: number;
 }
 
+// Builds the URL we bounce the user back to when OAuth ends without a usable
+// result. The frontend reads `integration_status` to show a clear message
+// (e.g. "declined" → "You cancelled the connection", "error" → "Something went
+// wrong, try again"). Works for both web URLs and mobile deep links.
+function onboardingRedirectUrl(
+  integrationStatus: string,
+  extraParams: Record<string, string> = {},
+): string {
+  const url = new URL(config.appOnboardingUrl);
+  url.searchParams.set("integration_status", integrationStatus);
+  for (const [key, value] of Object.entries(extraParams)) {
+    url.searchParams.set(key, value);
+  }
+  return url.toString();
+}
+
 // Exchanges the one-time authorization code for tokens (authorization_code grant).
 async function exchangeAuthCode(code: string): Promise<FortnoxTokenResponse> {
   const basic = Buffer.from(
@@ -66,14 +82,18 @@ fortnoxRouter.get("/auth", (req, res) => {
     (typeof req.query.tenant === "string" && req.query.tenant) ||
     process.env.FORTNOX_OAUTH_TENANT_ID;
   if (!tenantId) {
-    return res
-      .status(400)
-      .json({ error: "missing tenant — pass ?tenant=<id> or set FORTNOX_OAUTH_TENANT_ID" });
+    return res.status(400).json({
+      error:
+        "missing tenant — pass ?tenant=<id> or set FORTNOX_OAUTH_TENANT_ID",
+    });
   }
 
   const authorizeUrl = new URL(config.fortnox.authUrl);
   authorizeUrl.searchParams.set("client_id", config.fortnox.clientId);
-  authorizeUrl.searchParams.set("redirect_uri", `${config.baseUrl}/fortnox/callback`);
+  authorizeUrl.searchParams.set(
+    "redirect_uri",
+    `${config.baseUrl}/fortnox/callback`,
+  );
   authorizeUrl.searchParams.set("scope", config.fortnox.scope);
   authorizeUrl.searchParams.set("state", tenantId);
   authorizeUrl.searchParams.set("response_type", "code");
@@ -89,9 +109,29 @@ fortnoxRouter.get("/auth", (req, res) => {
 // blocked on it.
 fortnoxRouter.get("/callback", async (req, res) => {
   try {
-    const { code, state } = req.query;
-    if (typeof code !== "string") {
-      return res.status(400).json({ error: "missing code" });
+    const { code, state, error, error_description } = req.query;
+
+    // The user cancelled consent (error=access_denied) or Fortnox returned an
+    // OAuth error. Don't dump raw JSON at the browser — log for traceability
+    // (Railway captures stderr) and bounce back to onboarding with a status the
+    // frontend can explain.
+    if (typeof error === "string" && error) {
+      console.error(
+        `Fortnox OAuth declined/error: error=${error} description=${
+          typeof error_description === "string" ? error_description : "(none)"
+        }`,
+      );
+      const status = error === "access_denied" ? "declined" : "error";
+      return res.redirect(onboardingRedirectUrl(status));
+    }
+
+    // No error param but also no code — a broken/incomplete callback. Same
+    // graceful redirect rather than a bare "missing code" JSON response.
+    if (typeof code !== "string" || !code) {
+      console.error(
+        "Fortnox OAuth callback missing authorization code (no error param)",
+      );
+      return res.redirect(onboardingRedirectUrl("error"));
     }
     // `state` normally carries the tenant id we set in GET /fortnox/auth. For a
     // hand-built sandbox URL that omits it, fall back to FORTNOX_OAUTH_TENANT_ID.
@@ -102,9 +142,15 @@ fortnoxRouter.get("/callback", async (req, res) => {
         ? state
         : process.env.FORTNOX_OAUTH_TENANT_ID;
     if (!tenantId) {
-      return res.status(400).json({
-        error: "missing state/tenant — use /fortnox/auth or set FORTNOX_OAUTH_TENANT_ID",
-      });
+      // We have a valid code but nothing to attribute it to — a system/config
+      // problem, not a user decline. Log it and redirect with a distinct
+      // error_type so the frontend can tell this apart from a normal failure.
+      console.error(
+        "Fortnox OAuth callback could not resolve a tenant (no state, no FORTNOX_OAUTH_TENANT_ID)",
+      );
+      return res.redirect(
+        onboardingRedirectUrl("error", { error_type: "system_error" }),
+      );
     }
 
     const tokens = await exchangeAuthCode(code);
@@ -137,22 +183,29 @@ fortnoxRouter.get("/callback", async (req, res) => {
     if (config.nodeEnv === "development") {
       try {
         persistAccessTokenToEnv(tokens.access_token);
-        logger.info({ tenantId }, "Wrote FORTNOX_ACCESS_TOKEN to .env (SANDBOX DEBUG)");
+        logger.info(
+          { tenantId },
+          "Wrote FORTNOX_ACCESS_TOKEN to .env (SANDBOX DEBUG)",
+        );
       } catch (err) {
         logger.warn({ err }, "Could not persist FORTNOX_ACCESS_TOKEN to .env");
       }
     }
 
-    // Let the client in immediately — the connection is established.
-    res.status(200).json({ status: "connected", tenantId });
+    // Connection established — bounce the user back into the app's onboarding
+    // flow with a success status (Zero-UI: never render raw JSON at the user).
+    res.redirect(onboardingRedirectUrl("success"));
 
     // Fire-and-forget the "aha-moment" scan. runHistoricalScan swallows its own
     // errors, so this detached promise can never produce an unhandled rejection.
     void runHistoricalScan(tenantId);
   } catch (error) {
     logger.error({ err: error }, "Fortnox OAuth callback failed");
+    console.error("Fortnox OAuth callback failed:", error);
     if (!res.headersSent) {
-      return res.status(500).json({ error: "oauth callback failed" });
+      return res.redirect(
+        onboardingRedirectUrl("error", { error_type: "system_error" }),
+      );
     }
   }
 });

@@ -31,6 +31,7 @@ vi.mock("../../src/lib/config", () => ({
     nodeEnv: "test",
     port: 3000,
     baseUrl: "http://localhost:3000",
+    appOnboardingUrl: "https://app.shield-id.test/onboarding",
     useRealApis: false,
     requireWebhookSignature: true,
     supabase: { url: "x", serviceRoleKey: "x", anonKey: "x" },
@@ -71,7 +72,7 @@ beforeEach(() => {
 });
 
 describe("GET /fortnox/callback (integration)", () => {
-  it("returns 200 OK immediately and fires the background scan exactly once", async () => {
+  it("redirects to onboarding (success) and fires the background scan exactly once", async () => {
     const fetchMock = vi.fn(async () => tokenResponse());
     vi.stubGlobal("fetch", fetchMock);
 
@@ -79,9 +80,11 @@ describe("GET /fortnox/callback (integration)", () => {
       "/fortnox/callback?code=auth-123&state=tenant-xyz",
     );
 
-    // Client is let in right away.
-    expect(res.status).toBe(200);
-    expect(res.body).toEqual({ status: "connected", tenantId: "tenant-xyz" });
+    // Zero-UI: the user is bounced back into onboarding, never shown JSON.
+    expect(res.status).toBe(302);
+    expect(res.headers.location).toBe(
+      "https://app.shield-id.test/onboarding?integration_status=success",
+    );
 
     // Integration persisted for the tenant carried in `state`.
     expect(save).toHaveBeenCalledTimes(1);
@@ -99,27 +102,81 @@ describe("GET /fortnox/callback (integration)", () => {
     expect(scan).toHaveBeenCalledWith("tenant-xyz");
   });
 
-  it("returns 400 and does nothing when code or state is missing", async () => {
+  it("redirects to onboarding (system_error) when the tenant can't be resolved", async () => {
     const fetchMock = vi.fn(async () => tokenResponse());
     vi.stubGlobal("fetch", fetchMock);
 
+    // Valid code but no state and no FORTNOX_OAUTH_TENANT_ID fallback.
     const res = await request(app).get("/fortnox/callback?code=auth-123");
 
-    expect(res.status).toBe(400);
+    expect(res.status).toBe(302);
+    expect(res.headers.location).toBe(
+      "https://app.shield-id.test/onboarding?integration_status=error&error_type=system_error",
+    );
     expect(fetchMock).not.toHaveBeenCalled();
     expect(save).not.toHaveBeenCalled();
     expect(scan).not.toHaveBeenCalled();
   });
 
-  it("returns 500 and skips the scan when the code exchange fails", async () => {
-    const fetchMock = vi.fn(async () => new Response("invalid_grant", { status: 400 }));
+  it("redirects to onboarding (declined) when the user cancels consent", async () => {
+    const fetchMock = vi.fn(async () => tokenResponse());
+    vi.stubGlobal("fetch", fetchMock);
+
+    const res = await request(app).get(
+      "/fortnox/callback?error=access_denied&error_description=User+cancelled&state=tenant-xyz",
+    );
+
+    expect(res.status).toBe(302);
+    expect(res.headers.location).toBe(
+      "https://app.shield-id.test/onboarding?integration_status=declined",
+    );
+    // No token exchange, no persistence, no scan on a cancelled flow.
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+    expect(scan).not.toHaveBeenCalled();
+  });
+
+  it("redirects to onboarding (error) on a non-decline OAuth error", async () => {
+    vi.stubGlobal("fetch", vi.fn());
+
+    const res = await request(app).get(
+      "/fortnox/callback?error=server_error&error_description=boom",
+    );
+
+    expect(res.status).toBe(302);
+    expect(res.headers.location).toBe(
+      "https://app.shield-id.test/onboarding?integration_status=error",
+    );
+  });
+
+  it("redirects to onboarding (error) when code is missing and no error param is present", async () => {
+    const fetchMock = vi.fn(async () => tokenResponse());
+    vi.stubGlobal("fetch", fetchMock);
+
+    const res = await request(app).get("/fortnox/callback");
+
+    expect(res.status).toBe(302);
+    expect(res.headers.location).toBe(
+      "https://app.shield-id.test/onboarding?integration_status=error",
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("redirects to onboarding (system_error) when the code exchange fails", async () => {
+    const fetchMock = vi.fn(
+      async () => new Response("invalid_grant", { status: 400 }),
+    );
     vi.stubGlobal("fetch", fetchMock);
 
     const res = await request(app).get(
       "/fortnox/callback?code=bad&state=tenant-xyz",
     );
 
-    expect(res.status).toBe(500);
+    expect(res.status).toBe(302);
+    expect(res.headers.location).toBe(
+      "https://app.shield-id.test/onboarding?integration_status=error&error_type=system_error",
+    );
     expect(save).not.toHaveBeenCalled();
     expect(scan).not.toHaveBeenCalled();
   });
