@@ -100,7 +100,7 @@ Schema invariants (enforced in 0001_init.sql):
 ## 10. Testing & Mocking Strategy
 - **Test runner:** **Vitest** (fast, native TS/ESM). Run with `npm test`. Config lives in `vitest.config.ts` (or `vite.config.ts`).
 - **OpenAI Mock:** Provide a local mock for the OpenAI service. When `NODE_ENV=development`, intercept the request and return a simulated `GREEN`/`YELLOW`/`RED` based on hardcoded trigger words or amounts (e.g. amount `999999` → `RED`).
-- **Fortnox Sandbox:** Mock all outgoing PUT/POST to Fortnox (`/supplierinvoices/{id}`) during development unless `USE_REAL_APIS=true`. The API base URL is configurable via `FORTNOX_API_BASE_URL` for sandbox runs, and `scripts/smoke-test-sandbox.ts` (`npm run smoke:sandbox`) does read-only live calls. **Verified Fortnox specifics:** supplier invoices have no `sortby` field (don't sort the list) and no `/pdf` endpoint — the source file is fetched via `SupplierInvoiceFileConnections` → `/inbox/{FileId}`, which requires the `fileconnection` OAuth scope.
+- **Fortnox Sandbox:** Mock all outgoing PUT/POST to Fortnox (`/supplierinvoices/{id}`) during development unless `USE_REAL_APIS=true`. The API base URL is configurable via `FORTNOX_API_BASE_URL` for sandbox runs, and `scripts/smoke-test-sandbox.ts` (`npm run smoke:sandbox`) does read-only live calls. **Verified Fortnox specifics:** supplier invoices have no `sortby` field (don't sort the list) and no `/pdf` endpoint — the source file is fetched via `SupplierInvoiceFileConnections` → `/inbox/{FileId}`, which requires the `connectfile` OAuth scope.
 
 ## 11. Environment Variables
 Document every variable in `.env.example` (the canonical list). Never commit real secrets. Current set:
@@ -129,7 +129,7 @@ FORTNOX_WEBHOOK_SECRET=
 FORTNOX_TOKEN_URL=https://apps.fortnox.se/oauth-v1/token
 FORTNOX_API_BASE_URL=https://api.fortnox.se/3
 FORTNOX_AUTH_URL=https://apps.fortnox.se/oauth-v1/auth
-FORTNOX_OAUTH_SCOPE=companyinformation supplierinvoice fileconnection
+FORTNOX_OAUTH_SCOPE=companyinformation supplierinvoice connectfile
 FORTNOX_OAUTH_TENANT_ID=          # sandbox-only fallback tenant when OAuth state is omitted
 # FORTNOX_ACCESS_TOKEN is written automatically by the OAuth callback in dev (sandbox aid)
 
@@ -155,7 +155,7 @@ Health: **122/122 Vitest tests green**, `tsc --noEmit` clean across `tsconfig.js
 **Deployment steps NOT yet done** (code ready, ask before running — touches prod/DB):
 - Run migration `0008_cron_jobs.sql` + store Vault secrets (`shield_api_url`, `shield_cron_secret`) in Supabase.
 - Register `/webhooks/stripe` in the Stripe dashboard; set `STRIPE_*` secrets.
-- Enable the `fileconnection` scope on the Fortnox app; **existing tenants must re-run OAuth** to mint a token carrying the new scope.
+- Enable the `connectfile` scope on the Fortnox app; **existing tenants must re-run OAuth** to mint a token carrying the new scope.
 - Deploy the backend (no Dockerfile/deploy config yet) — needed for a public URL before crons/webhooks work.
 
 **Open follow-ups (not blocking):** the `/inbox/{FileId}` binary download path is implemented to the documented structure but not yet empirically downloaded in the smoke test; the soft-lock `Comments` write overwrites any existing comment (shared single-field PUT with `addInvoiceComment`).

@@ -224,7 +224,7 @@ export class FortnoxApiClient implements FortnoxClient {
   // and returns its FileId, or null if no file is connected yet. Verified live:
   // the connection list carries `SupplierInvoiceNumber` + `FileId`.
   //
-  // IMPORTANT: the OAuth integration MUST include the `fileconnection`
+  // IMPORTANT: the OAuth integration MUST include the `connectfile`
   // scope (enable it in the Fortnox Developer Portal) — without it this GET
   // returns 403 in production.
   private async resolveSupplierInvoiceFileId(
@@ -255,7 +255,7 @@ export class FortnoxApiClient implements FortnoxClient {
   // 404/429 download is retried with exponential backoff. On final failure we
   // throw; the webhook route then falls back to JSON metadata.
   //
-  // IMPORTANT: requires the `fileconnection` scope on the Fortnox
+  // IMPORTANT: requires the `connectfile` scope on the Fortnox
   // integration (Developer Portal) — see resolveSupplierInvoiceFileId.
   async getInvoicePdf(input: {
     tenantId: string;
