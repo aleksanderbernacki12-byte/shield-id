@@ -4,15 +4,26 @@ import type {
   FortnoxInvoiceState,
   FortnoxStatusUpdate,
   FortnoxSupplierInvoiceSummary,
-  PlatformIntegrationRow,
 } from "../../types";
 import type { FortnoxConfig } from "../../lib/config";
-import { findIntegration, updateIntegrationTokens } from "../../db/queries";
+import {
+  acquireFortnoxTokenLock,
+  releaseFortnoxTokenLock,
+  updateIntegrationTokens,
+} from "../../db/queries";
 import { logger } from "../../lib/logger";
 
 const FORTNOX_PLATFORM = "fortnox";
-// Refresh slightly ahead of expiry so an in-flight request never races the clock.
-const TOKEN_EXPIRY_SKEW_MS = 60_000;
+// Rotate the token when less than 5 minutes of lifetime remain, so an in-flight
+// request never races the clock against expiry.
+const TOKEN_REFRESH_BUFFER_MS = 5 * 60_000;
+// How long the refresh lease is held server-side. Long enough for one Fortnox
+// token call; short enough that a crashed holder's lease self-clears quickly.
+const TOKEN_LOCK_LEASE_SECONDS = 30;
+// A loser (another worker is refreshing) re-checks this often, up to the timeout,
+// then gives up rather than hang the request forever.
+const TOKEN_LOCK_POLL_MS = 250;
+const TOKEN_LOCK_WAIT_TIMEOUT_MS = 15_000;
 // PDF generation can lag behind the webhook; retry transient 404/429 before giving up.
 const RETRYABLE_PDF_STATUS = new Set([404, 429]);
 
@@ -48,35 +59,77 @@ export class FortnoxApiClient implements FortnoxClient {
     private readonly retry: RetryOptions = DEFAULT_RETRY,
   ) {}
 
-  // Returns a usable access token, transparently refreshing it via the stored
-  // refresh_token when token_expires_at has passed (or is about to).
+  // Returns a usable access token, transparently rotating it via the stored
+  // refresh_token when fewer than TOKEN_REFRESH_BUFFER_MS remain.
+  //
+  // Fortnox refresh tokens are single-use, so the rotation is serialised per
+  // tenant with a DB lease (acquire_fortnox_token_lock = SELECT ... FOR UPDATE in
+  // an RPC). Exactly one caller refreshes while holding the lease across the whole
+  // Fortnox HTTP call and the token save; the lease is always released in a
+  // finally block. Concurrent callers either reuse a still-valid token or wait for
+  // the in-flight refresh to land and then read the rotated token.
   private async accessTokenFor(tenantId: string): Promise<string> {
-    const integration = await findIntegration(tenantId, FORTNOX_PLATFORM);
-    if (!integration) {
-      throw new Error(`No Fortnox integration for tenant ${tenantId}`);
-    }
+    const deadline = Date.now() + TOKEN_LOCK_WAIT_TIMEOUT_MS;
 
-    if (this.isTokenExpired(integration)) {
-      if (!integration.refresh_token) {
+    for (;;) {
+      const lock = await acquireFortnoxTokenLock(
+        tenantId,
+        FORTNOX_PLATFORM,
+        TOKEN_LOCK_LEASE_SECONDS,
+      );
+      if (!lock.found) {
+        throw new Error(`No Fortnox integration for tenant ${tenantId}`);
+      }
+
+      if (lock.acquired) {
+        // We own the lease — decide and (if needed) refresh, then always release.
+        try {
+          if (lock.accessToken && !this.needsRefresh(lock.tokenExpiresAt)) {
+            return lock.accessToken;
+          }
+          if (!lock.refreshToken) {
+            throw new Error(
+              `Fortnox access token expired and no refresh token for tenant ${tenantId}`,
+            );
+          }
+          return await this.refreshAccessToken(tenantId, lock.refreshToken);
+        } finally {
+          await this.releaseTokenLock(tenantId);
+        }
+      }
+
+      // Another worker holds the lease. If the stored token is still good, use
+      // it; otherwise wait for that refresh to land and retry.
+      if (lock.accessToken && !this.needsRefresh(lock.tokenExpiresAt)) {
+        return lock.accessToken;
+      }
+      if (Date.now() >= deadline) {
         throw new Error(
-          `Fortnox access token expired and no refresh token for tenant ${tenantId}`,
+          `Timed out waiting for a concurrent Fortnox token refresh for tenant ${tenantId}`,
         );
       }
-      return this.refreshAccessToken(tenantId, integration.refresh_token);
+      await sleep(TOKEN_LOCK_POLL_MS);
     }
-
-    if (!integration.access_token) {
-      throw new Error(`No Fortnox access token for tenant ${tenantId}`);
-    }
-    return integration.access_token;
   }
 
-  private isTokenExpired(integration: PlatformIntegrationRow): boolean {
-    if (!integration.access_token) return true;
+  private needsRefresh(tokenExpiresAt: string | null): boolean {
     // No recorded expiry — treat the token as valid and let the API reject it.
-    if (!integration.token_expires_at) return false;
-    const expiresAt = new Date(integration.token_expires_at).getTime();
-    return Date.now() >= expiresAt - TOKEN_EXPIRY_SKEW_MS;
+    if (!tokenExpiresAt) return false;
+    const expiresAt = new Date(tokenExpiresAt).getTime();
+    return Date.now() >= expiresAt - TOKEN_REFRESH_BUFFER_MS;
+  }
+
+  // Best-effort lease release: never let a release failure mask the real error
+  // from the refresh path. The lease self-expires server-side as a backstop.
+  private async releaseTokenLock(tenantId: string): Promise<void> {
+    try {
+      await releaseFortnoxTokenLock(tenantId, FORTNOX_PLATFORM);
+    } catch (err) {
+      logger.warn(
+        { err, tenantId },
+        "Failed to release Fortnox token lock — lease will auto-expire",
+      );
+    }
   }
 
   private async refreshAccessToken(

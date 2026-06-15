@@ -202,6 +202,8 @@ export interface PlatformIntegrationRow {
   stripe_customer_id: string | null;
   /** Paid-through timestamp from Stripe (checkout/invoice.paid); null until linked. */
   current_period_end: string | null;
+  /** Refresh-lease expiry; while in the future a token rotation is in flight. */
+  token_locked_until: string | null;
   created_at: string;
 }
 

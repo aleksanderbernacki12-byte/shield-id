@@ -88,6 +88,74 @@ export async function updateIntegrationTokens(
   if (error) throw error;
 }
 
+export interface FortnoxTokenLock {
+  /** Whether an integration row exists for this (tenant, platform). */
+  found: boolean;
+  /** Whether THIS caller now holds the refresh lease. */
+  acquired: boolean;
+  accessToken: string | null;
+  refreshToken: string | null;
+  tokenExpiresAt: string | null;
+}
+
+// Atomically claims the token-refresh lease for one tenant's integration via the
+// acquire_fortnox_token_lock RPC (SELECT ... FOR UPDATE inside a single
+// transaction). Only one concurrent caller wins `acquired: true`; the holder MUST
+// call releaseFortnoxTokenLock afterwards (the lease also auto-expires server-side
+// as a deadlock backstop). See migration 20260615003922_fortnox_token_lock.
+export async function acquireFortnoxTokenLock(
+  tenantId: string,
+  platform: string,
+  leaseSeconds: number,
+): Promise<FortnoxTokenLock> {
+  const { data, error } = await supabase.rpc("acquire_fortnox_token_lock", {
+    p_tenant_id: tenantId,
+    p_platform: platform,
+    p_lease_seconds: leaseSeconds,
+  });
+  if (error) throw error;
+  const row = (
+    data as
+      | {
+          found: boolean;
+          acquired: boolean;
+          access_token: string | null;
+          refresh_token: string | null;
+          token_expires_at: string | null;
+        }[]
+      | null
+  )?.[0];
+  if (!row)
+    return {
+      found: false,
+      acquired: false,
+      accessToken: null,
+      refreshToken: null,
+      tokenExpiresAt: null,
+    };
+  return {
+    found: row.found,
+    acquired: row.acquired,
+    accessToken: row.access_token,
+    refreshToken: row.refresh_token,
+    tokenExpiresAt: row.token_expires_at,
+  };
+}
+
+// Releases the refresh lease. Called from the client's finally block, so it must
+// not throw the lease-release error over a real refresh error — the caller wraps
+// it. Idempotent server-side.
+export async function releaseFortnoxTokenLock(
+  tenantId: string,
+  platform: string,
+): Promise<void> {
+  const { error } = await supabase.rpc("release_fortnox_token_lock", {
+    p_tenant_id: tenantId,
+    p_platform: platform,
+  });
+  if (error) throw error;
+}
+
 export interface SubscriptionScanResult {
   detectedVendorCount: number;
   assignedTier: SubscriptionTier;
@@ -276,7 +344,8 @@ export async function linkStripeSubscription(
     stripe_subscription_id: stripe.subscriptionId,
     stripe_customer_id: stripe.customerId,
   };
-  if (stripe.currentPeriodEnd) patch.current_period_end = stripe.currentPeriodEnd;
+  if (stripe.currentPeriodEnd)
+    patch.current_period_end = stripe.currentPeriodEnd;
   const { data, error } = await supabase
     .from("platform_integrations")
     .update(patch)
@@ -298,7 +367,8 @@ export async function updateBillingByStripeRef(
 ): Promise<number> {
   const patch: Record<string, unknown> = {};
   if (update.status) patch.subscription_status = update.status;
-  if (update.currentPeriodEnd) patch.current_period_end = update.currentPeriodEnd;
+  if (update.currentPeriodEnd)
+    patch.current_period_end = update.currentPeriodEnd;
   if (Object.keys(patch).length === 0) return 0;
 
   let query = supabase.from("platform_integrations").update(patch);
