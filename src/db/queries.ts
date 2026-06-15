@@ -15,6 +15,7 @@ import type {
   SubscriptionStatus,
   FortnoxSyncJobRow,
   FortnoxInvoiceAnalysisStatus,
+  RiskFactor,
 } from "../types";
 
 // ─── tenants ──────────────────────────────────────────────────────────────────
@@ -851,6 +852,34 @@ export interface InsertInvoiceAuditInput {
   currency: string | null;
   layoutHash: string | null;
   rawPayload: unknown;
+  riskFactors: RiskFactor[];
+}
+
+// Recent invoices from the same vendor (within a time window), excluding this
+// invoice's own audit row — feeds the deterministic duplicate check. Amount is
+// coerced to a number (PostgREST may surface NUMERIC as a string).
+export async function findRecentInvoicesForVendor(
+  tenantId: string,
+  vendorId: string,
+  sinceIso: string,
+  excludeExternalId: string,
+): Promise<{ external_invoice_id: string; amount: number | null }[]> {
+  const { data, error } = await supabase
+    .from("invoice_audits")
+    .select("external_invoice_id, amount")
+    .eq("tenant_id", tenantId)
+    .eq("vendor_id", vendorId)
+    .gte("created_at", sinceIso)
+    .neq("external_invoice_id", excludeExternalId);
+  if (error) throw error;
+  return (
+    (data as
+      | { external_invoice_id: string; amount: number | string | null }[]
+      | null) ?? []
+  ).map((row) => ({
+    external_invoice_id: row.external_invoice_id,
+    amount: row.amount === null ? null : Number(row.amount),
+  }));
 }
 
 /**
@@ -874,6 +903,7 @@ export async function insertInvoiceAudit(
       currency: input.currency,
       layout_hash: input.layoutHash,
       raw_payload: input.rawPayload,
+      risk_factors: input.riskFactors,
     })
     .select()
     .single();
@@ -920,6 +950,7 @@ export async function updateInvoiceAuditAnalysis(
     currency: string | null;
     layoutHash: string | null;
     rawPayload: unknown;
+    riskFactors: RiskFactor[];
   },
 ): Promise<void> {
   const { error } = await supabase
@@ -932,6 +963,7 @@ export async function updateInvoiceAuditAnalysis(
       currency: fields.currency,
       layout_hash: fields.layoutHash,
       raw_payload: fields.rawPayload,
+      risk_factors: fields.riskFactors,
     })
     .eq("tenant_id", tenantId)
     .eq("external_invoice_id", externalInvoiceId);

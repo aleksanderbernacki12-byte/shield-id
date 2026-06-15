@@ -1,6 +1,7 @@
 import { logger } from "../../lib/logger";
 import { findCachedAudit } from "../../lib/idempotency";
 import { analyzeInvoice } from "../../core/detection/engine";
+import { detectDuplicateFactor, escalate } from "../../core/risk/rules";
 import { buildMagicLinkUrl, generateMagicLink } from "../../lib/magic-link";
 import { extractPdfMetadata } from "../../lib/pdf-extractor";
 import { getFortnoxClient } from "./index";
@@ -8,6 +9,7 @@ import { getSmsProvider } from "../sms";
 import {
   bumpDetectedVendorCount,
   findIntegration,
+  findRecentInvoicesForVendor,
   insertInvoiceAudit,
   recordBankAccount,
   recordPdfFingerprint,
@@ -17,6 +19,7 @@ import {
 } from "../../db/queries";
 import type {
   DetectionResult,
+  RiskFactor,
   RiskLevel,
   TenantRow,
   UniversalInvoice,
@@ -24,6 +27,46 @@ import type {
 
 const SOFT_LOCK_STATUS = "Ej klar";
 const FORTNOX_PLATFORM = "fortnox";
+// Duplicate-billing lookback window for the deterministic duplicate check.
+const DUPLICATE_WINDOW_DAYS = 30;
+
+function isoDaysAgo(days: number): string {
+  return new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+}
+
+// Runs the deterministic engine (no AI) plus the duplicate check, composing the
+// final risk level + structured risk factors. This is the single analysis step the
+// pipeline persists.
+async function runDeterministicAnalysis(
+  invoice: UniversalInvoice,
+  vendorId: string,
+): Promise<DetectionResult> {
+  const detection = await analyzeInvoice(invoice, vendorId, { useAi: false });
+
+  const recent = await findRecentInvoicesForVendor(
+    invoice.tenantId,
+    vendorId,
+    isoDaysAgo(DUPLICATE_WINDOW_DAYS),
+    invoice.externalInvoiceId,
+  );
+  const duplicate = detectDuplicateFactor(
+    { externalInvoiceId: invoice.externalInvoiceId, amount: invoice.amount },
+    recent,
+  );
+
+  if (!duplicate) return detection;
+
+  const riskFactors: RiskFactor[] = [...detection.riskFactors, duplicate];
+  const riskLevel = escalate(detection.riskLevel, duplicate.severity);
+  return {
+    ...detection,
+    riskLevel,
+    reasoning: [detection.reasoning, duplicate.description]
+      .filter(Boolean)
+      .join(" "),
+    riskFactors,
+  };
+}
 
 // What the shared pipeline did with an invoice, so each caller (webhook routes,
 // background sync) can shape its own response/logging.
@@ -167,7 +210,7 @@ export async function analyzeAndPersist(
   });
 
   const enrichedInvoice = await enrichWithPdf(invoice, tenant.id);
-  const result = await analyzeInvoice(enrichedInvoice, vendor.id);
+  const result = await runDeterministicAnalysis(enrichedInvoice, vendor.id);
 
   // Re-analysis of a changed invoice: UPDATE the existing audit in place (never
   // DELETE — stays within the append-only invariant), re-record history, and
@@ -184,6 +227,7 @@ export async function analyzeAndPersist(
         currency: enrichedInvoice.currency,
         layoutHash: enrichedInvoice.pdfMetadata?.layoutHash ?? null,
         rawPayload: enrichedInvoice.rawPayload,
+        riskFactors: result.riskFactors,
       },
     );
     await recordHistory(enrichedInvoice, tenant.id, vendor.id, result);
@@ -207,6 +251,7 @@ export async function analyzeAndPersist(
     currency: enrichedInvoice.currency,
     layoutHash: enrichedInvoice.pdfMetadata?.layoutHash ?? null,
     rawPayload: enrichedInvoice.rawPayload,
+    riskFactors: result.riskFactors,
   });
 
   // Lost the concurrent-duplicate race — the winner owns the side effects.

@@ -1,5 +1,11 @@
 import { describe, it, expect } from 'vitest';
-import { escalate, evaluateRisk, pdfMatchesFraudTool } from '../src/core/risk/rules';
+import {
+  detectDuplicateFactor,
+  escalate,
+  evaluateRisk,
+  pdfMatchesFraudTool,
+  stripSeparators,
+} from '../src/core/risk/rules';
 import type { AiRiskAssessment, RiskSignals } from '../src/types';
 
 const safeSignals: RiskSignals = {
@@ -86,5 +92,66 @@ describe('evaluateRisk', () => {
     const result = evaluateRisk(safeSignals, redAi);
     expect(result.riskLevel).toBe('RED');
     expect(result.aiRiskScore).toBe(0.9);
+  });
+
+  it('emits structured risk_factors with stable codes', () => {
+    const result = evaluateRisk({ ...safeSignals, bankAccountChanged: true }, greenAi);
+    expect(result.riskFactors).toEqual([
+      expect.objectContaining({ code: 'NEW_BANKGIRO_DETECTED', severity: 'RED' }),
+    ]);
+  });
+
+  describe('no-AI (deterministic) scoring', () => {
+    it('scores from the rules alone when no AI verdict is given', () => {
+      const clean = evaluateRisk(safeSignals);
+      expect(clean.riskLevel).toBe('GREEN');
+      expect(clean.aiRiskScore).toBe(0);
+      expect(clean.riskFactors).toEqual([]);
+
+      const red = evaluateRisk({ ...safeSignals, bankAccountChanged: true });
+      expect(red.riskLevel).toBe('RED');
+      expect(red.aiRiskScore).toBe(0.9);
+    });
+  });
+});
+
+describe('stripSeparators', () => {
+  it('removes spaces and dashes', () => {
+    expect(stripSeparators('INV-100')).toBe('INV100');
+    expect(stripSeparators('1234 5678-9')).toBe('123456789');
+  });
+});
+
+describe('detectDuplicateFactor', () => {
+  const current = { externalInvoiceId: 'INV-100', amount: 12400 };
+
+  it('returns null when nothing matches', () => {
+    expect(
+      detectDuplicateFactor(current, [
+        { external_invoice_id: 'INV-200', amount: 999 },
+      ]),
+    ).toBeNull();
+  });
+
+  it('flags a duplicate on an exact amount match', () => {
+    const factor = detectDuplicateFactor(current, [
+      { external_invoice_id: 'INV-OLD', amount: 12400 },
+    ]);
+    expect(factor).toMatchObject({ code: 'SUSPECTED_DUPLICATE', severity: 'YELLOW' });
+  });
+
+  it('flags a duplicate on a normalized invoice-number match', () => {
+    const factor = detectDuplicateFactor(current, [
+      { external_invoice_id: 'INV100', amount: 1 },
+    ]);
+    expect(factor?.code).toBe('SUSPECTED_DUPLICATE');
+  });
+
+  it('ignores null amounts', () => {
+    expect(
+      detectDuplicateFactor(current, [
+        { external_invoice_id: 'INV-200', amount: null },
+      ]),
+    ).toBeNull();
   });
 });

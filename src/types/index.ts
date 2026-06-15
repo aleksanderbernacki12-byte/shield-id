@@ -84,11 +84,21 @@ export interface RiskSignals {
   layoutReusedByOtherVendor: boolean;
 }
 
+// One deterministic rule that fired, with a stable machine code, its severity
+// (mapped onto the GREEN/YELLOW/RED vocabulary), and a human description. Persisted
+// as the invoice_audits.risk_factors JSONB array.
+export interface RiskFactor {
+  code: string;
+  severity: RiskLevel;
+  description: string;
+}
+
 export interface DetectionResult {
   riskLevel: RiskLevel;
   aiRiskScore: number;
   reasoning: string;
   signals: RiskSignals;
+  riskFactors: RiskFactor[];
 }
 
 // ─── External service interfaces ──────────────────────────────────────────────
@@ -317,5 +327,7 @@ export interface InvoiceAuditRow {
   currency: string | null;
   layout_hash: string | null;
   raw_payload: unknown;
+  /** Structured deterministic-rule output; null on rows written before the column. */
+  risk_factors: RiskFactor[] | null;
   created_at: string;
 }

@@ -1,12 +1,25 @@
 import type {
   AiRiskAssessment,
   DetectionResult,
+  RiskFactor,
   RiskLevel,
   RiskSignals,
 } from "../../types";
 
 /** YELLOW threshold: current amount exceeds 300% of the historical average. */
 export const AMOUNT_SPIKE_RATIO = 3;
+
+/** Deterministic score per level, used when scoring without an AI verdict. */
+const DETERMINISTIC_SCORE: Record<RiskLevel, number> = {
+  GREEN: 0,
+  YELLOW: 0.5,
+  RED: 0.9,
+};
+
+/** Strips spaces and dashes so numbers compare stably across formatting. */
+export function stripSeparators(value: string): string {
+  return value.replace(/[\s-]/g, "");
+}
 
 // Case-insensitive substrings matched against the PDF Creator/Producer metadata.
 // A legitimate accounting platform (Fortnox, Visma, Björn Lundén, etc.) stamps
@@ -59,52 +72,91 @@ export function pdfMatchesFraudTool(
   return KNOWN_FRAUD_PDF_TOOLS.some((tool) => haystack.includes(tool));
 }
 
-// Pure combination of DB-derived signals and the AI verdict into a final tier.
-// The final level is the most severe of the rule-based level and the AI's level.
-export function evaluateRisk(
-  signals: RiskSignals,
-  ai: AiRiskAssessment,
-): DetectionResult {
-  const reasons: string[] = [];
-  let ruleLevel: RiskLevel = "GREEN";
+// Maps the DB-derived signals to structured risk factors (stable machine codes +
+// human descriptions). The descriptions double as the reasoning text, so the codes
+// and the prose stay in sync.
+function signalsToRiskFactors(signals: RiskSignals): RiskFactor[] {
+  const factors: RiskFactor[] = [];
 
   if (signals.bankAccountChanged) {
-    ruleLevel = escalate(ruleLevel, "RED");
-    reasons.push("Bank account changed and does not match vendor history.");
+    factors.push({
+      code: "NEW_BANKGIRO_DETECTED",
+      severity: "RED",
+      description: "Bank account changed and does not match vendor history.",
+    });
   }
   if (signals.pdfMatchesFraudTool) {
-    ruleLevel = escalate(ruleLevel, "RED");
-    reasons.push("PDF metadata matches a known fraud-generation tool.");
+    factors.push({
+      code: "FRAUD_PDF_TOOL",
+      severity: "RED",
+      description: "PDF metadata matches a known fraud-generation tool.",
+    });
   }
   if (signals.layoutPreviouslyBlocked) {
     // Same template as an invoice an admin already blocked — the fraudster has
     // only changed the company name. Block immediately.
-    ruleLevel = escalate(ruleLevel, "RED");
-    reasons.push(
-      "Invoice layout matches a template previously BLOCKED for fraud.",
-    );
+    factors.push({
+      code: "LAYOUT_PREVIOUSLY_BLOCKED",
+      severity: "RED",
+      description:
+        "Invoice layout matches a template previously BLOCKED for fraud.",
+    });
   }
   if (signals.layoutReusedByOtherVendor) {
-    // Two distinct vendors sending the exact same unique text structure. Could
-    // be a shared fraud template — needs manual review (unless it is a known
-    // standard template, which the AI is asked to weigh).
-    ruleLevel = escalate(ruleLevel, "YELLOW");
-    reasons.push(
-      "Invoice layout is reused by a different vendor in this tenant.",
-    );
+    // Two distinct vendors sending the exact same unique text structure — could
+    // be a shared fraud template; needs manual review.
+    factors.push({
+      code: "LAYOUT_REUSED_OTHER_VENDOR",
+      severity: "YELLOW",
+      description:
+        "Invoice layout is reused by a different vendor in this tenant.",
+    });
   }
   if (
     signals.amountRatio !== null &&
     signals.amountRatio > AMOUNT_SPIKE_RATIO
   ) {
-    ruleLevel = escalate(ruleLevel, "YELLOW");
-    reasons.push(
-      `Amount is ${signals.amountRatio.toFixed(1)}x the vendor's historical average.`,
-    );
+    factors.push({
+      code: "AMOUNT_SPIKE",
+      severity: "YELLOW",
+      description: `Amount is ${signals.amountRatio.toFixed(1)}x the vendor's historical average.`,
+    });
   }
   if (signals.pdfCreatorNew) {
-    ruleLevel = escalate(ruleLevel, "YELLOW");
-    reasons.push("New (but not flagged) PDF creator for this vendor.");
+    factors.push({
+      code: "NEW_PDF_CREATOR",
+      severity: "YELLOW",
+      description: "New (but not flagged) PDF creator for this vendor.",
+    });
+  }
+
+  return factors;
+}
+
+// Pure combination of DB-derived signals (and an optional AI verdict) into a final
+// tier. The rule level is the most severe of the fired factors; when an AI verdict
+// is supplied the final level escalates to include it (legacy behavior). When `ai`
+// is omitted the scoring is fully deterministic (the no-AI pipeline path).
+export function evaluateRisk(
+  signals: RiskSignals,
+  ai?: AiRiskAssessment | null,
+): DetectionResult {
+  const riskFactors = signalsToRiskFactors(signals);
+  const ruleLevel = riskFactors.reduce<RiskLevel>(
+    (level, factor) => escalate(level, factor.severity),
+    "GREEN",
+  );
+  const reasons = riskFactors.map((factor) => factor.description);
+
+  if (!ai) {
+    const riskLevel = ruleLevel;
+    return {
+      riskLevel,
+      aiRiskScore: DETERMINISTIC_SCORE[riskLevel],
+      reasoning: reasons.join(" ") || "No deterministic risk factors detected.",
+      signals,
+      riskFactors,
+    };
   }
 
   const riskLevel = escalate(ruleLevel, ai.riskLevel);
@@ -117,5 +169,37 @@ export function evaluateRisk(
     aiRiskScore: ai.riskScore,
     reasoning: reasons.join(" "),
     signals,
+    riskFactors,
   };
+}
+
+// Deterministic double-billing check: a SUSPECTED_DUPLICATE factor when a recent
+// invoice from the same vendor shares this invoice's normalized number, or its
+// exact amount. `recentRows` is pre-fetched (same vendor, within the time window,
+// already excluding this invoice's own audit row). Numbers are stripped of
+// spaces/dashes before comparison so formatting variants (INV-1 vs INV1) collide.
+export function detectDuplicateFactor(
+  current: { externalInvoiceId: string; amount: number },
+  recentRows: { external_invoice_id: string; amount: number | null }[],
+): RiskFactor | null {
+  const currentNumber = stripSeparators(current.externalInvoiceId);
+
+  for (const row of recentRows) {
+    if (stripSeparators(row.external_invoice_id) === currentNumber) {
+      return {
+        code: "SUSPECTED_DUPLICATE",
+        severity: "YELLOW",
+        description: `Invoice number matches a recent invoice (${row.external_invoice_id}) from this vendor.`,
+      };
+    }
+    if (row.amount !== null && row.amount === current.amount) {
+      return {
+        code: "SUSPECTED_DUPLICATE",
+        severity: "YELLOW",
+        description: `Amount matches a recent invoice (${row.external_invoice_id}) from this vendor.`,
+      };
+    }
+  }
+
+  return null;
 }

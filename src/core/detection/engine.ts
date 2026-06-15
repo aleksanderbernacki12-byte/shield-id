@@ -18,6 +18,7 @@ import { evaluateRisk, pdfMatchesFraudTool } from "../risk/rules";
 export async function analyzeInvoice(
   invoice: UniversalInvoice,
   vendorId: string,
+  opts: { useAi?: boolean } = {},
 ): Promise<DetectionResult> {
   const [bankAccounts, pdfFingerprints, avgAmount] = await Promise.all([
     listBankAccounts(invoice.tenantId, vendorId),
@@ -66,6 +67,12 @@ export async function analyzeInvoice(
     layoutReusedByOtherVendor:
       !layoutHistory.blockedBefore && layoutHistory.reusedByOtherVendor,
   };
+
+  // Deterministic path (opts.useAi === false): score from the DB-derived signals
+  // alone, no AI call. Used by the background pipeline (CLAUDE.md §5 rules).
+  if (opts.useAi === false) {
+    return evaluateRisk(signals);
+  }
 
   const ai = await getAiProvider().assessInvoiceRisk({
     invoice,

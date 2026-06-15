@@ -92,6 +92,9 @@ vi.mock("../../src/db/queries", async () => {
       const key = `${tenantId}:${externalInvoiceId}`;
       return auditStore.get(key) ?? null;
     }),
+    // No prior invoices from the vendor → the deterministic duplicate check is a
+    // no-op in these scenarios.
+    findRecentInvoicesForVendor: vi.fn(async () => []),
     insertInvoiceAudit: vi.fn(async (input: {
       tenantId: string;
       externalInvoiceId: string;
@@ -103,6 +106,7 @@ vi.mock("../../src/db/queries", async () => {
       currency: string | null;
       layoutHash: string | null;
       rawPayload: unknown;
+      riskFactors: InvoiceAuditRow["risk_factors"];
     }) => {
       const key = `${input.tenantId}:${input.externalInvoiceId}`;
       if (auditStore.has(key)) return { audit: null, duplicate: true };
@@ -122,6 +126,7 @@ vi.mock("../../src/db/queries", async () => {
         currency: input.currency,
         layout_hash: input.layoutHash,
         raw_payload: input.rawPayload,
+        risk_factors: input.riskFactors,
         created_at: new Date().toISOString(),
       };
       auditStore.set(key, audit);
