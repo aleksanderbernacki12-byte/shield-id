@@ -19,13 +19,30 @@ const CATALOG_SHARK_TRIGGERS = [
   "indexuppdatering",
   "katalog",
 ];
-const LOOKALIKE_TRIGGERS = [
-  "bolagsverket",
+// Real Swedish authorities: an exact name is legitimate (GREEN); the same name
+// with any deviating addition ("Skatteverket AB") is an impersonation attempt
+// that must trigger LOOKALIKE_BRAND — mirrors the production SYSTEM_PROMPT.
+const AUTHORITY_NAMES = [
   "skatteverket",
-  "skatterevisorer",
+  "bolagsverket",
+  "prv",
   "patent- och registreringsverket",
+  "kronofogden",
 ];
+// Names that are never a legitimate authority — always an impersonation pattern.
+const LOOKALIKE_TERMS = ["skatterevisorer"];
 const VAGUE_TRIGGERS = ["enligt överenskommelse"];
+
+// True only for impersonations: a name that contains a real authority but is not
+// exactly that authority, or an inherently imitative term. An exact authority
+// name returns false (legitimate, GREEN).
+function isLookalikeBrand(vendorName: string): boolean {
+  const name = vendorName.trim().toLowerCase();
+  if (AUTHORITY_NAMES.includes(name)) return false;
+  if (AUTHORITY_NAMES.some((authority) => name.includes(authority)))
+    return true;
+  return LOOKALIKE_TERMS.some((term) => name.includes(term));
+}
 const SHORT_PAYMENT_TERM_DAYS = 5;
 
 function paymentTermDays(invoice: UniversalInvoice): number | null {
@@ -48,7 +65,7 @@ export class MockAiProvider implements AiProvider {
     const riskFactors: AiRiskFactor[] = [];
     let riskLevel: RiskLevel = "GREEN";
 
-    if (LOOKALIKE_TRIGGERS.some((trigger) => vendor.includes(trigger))) {
+    if (isLookalikeBrand(invoice.vendor.name)) {
       riskFactors.push({
         code: "LOOKALIKE_BRAND",
         description:
