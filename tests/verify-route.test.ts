@@ -135,6 +135,42 @@ describe("GET /verify (idempotent view)", () => {
     expect(res.text).toContain("text-amber-900");
   });
 
+  it("renders the structured risk_factors from the JSONB column", async () => {
+    db.findAuditByMagicLinkHash.mockResolvedValue(
+      makeAudit({
+        risk_factors: [
+          {
+            code: "NEW_BANKGIRO_DETECTED",
+            severity: "RED",
+            description: "Bank account changed and does not match vendor history.",
+          },
+          {
+            code: "SUSPECTED_DUPLICATE",
+            severity: "YELLOW",
+            description: "Amount matches a recent invoice (INV-OLD) from this vendor.",
+          },
+        ],
+      }),
+    );
+
+    const res = await request(app).get("/verify?token=abc");
+
+    expect(res.status).toBe(200);
+    expect(res.text).toContain("Riskfaktorer");
+    expect(res.text).toContain("does not match vendor history");
+    expect(res.text).toContain("Amount matches a recent invoice (INV-OLD)");
+    // Per-factor severity chips.
+    expect(res.text).toContain("border-amber-200 bg-amber-50");
+  });
+
+  it("omits the risk-factor section when there are none", async () => {
+    db.findAuditByMagicLinkHash.mockResolvedValue(makeAudit({ risk_factors: [] }));
+
+    const res = await request(app).get("/verify?token=abc");
+
+    expect(res.text).not.toContain("Riskfaktorer");
+  });
+
   it("renders the approved result from DB status without calling Fortnox", async () => {
     db.findAuditByMagicLinkHash.mockResolvedValue(
       makeAudit({ status: "approved" }),
@@ -214,7 +250,7 @@ describe("POST /verify/action (mutate + PRG redirect)", () => {
     );
   });
 
-  it("block: keeps the soft-lock (no Fortnox status change), marks blocked + suspicious, 303 back", async () => {
+  it("block: asserts the soft-lock (Ej klar), marks blocked + suspicious, 303 back", async () => {
     db.findAuditByMagicLinkHash.mockResolvedValue(makeAudit());
 
     const res = await request(app)
@@ -224,7 +260,11 @@ describe("POST /verify/action (mutate + PRG redirect)", () => {
 
     expect(res.status).toBe(303);
     expect(res.headers.location).toBe("/verify?token=abc");
-    expect(fortnox.setInvoiceStatus).not.toHaveBeenCalled();
+    // Block soft-locks the invoice — re-asserting on a RED is a no-op, but a
+    // YELLOW (never locked up front) gets locked here.
+    expect(fortnox.setInvoiceStatus).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "Ej klar" }),
+    );
     expect(db.updateInvoiceAuditStatus).toHaveBeenCalledWith("audit-1", "blocked");
     expect(db.setBankAccountTrust).toHaveBeenCalledWith(
       "vendor-1",

@@ -37,11 +37,13 @@ const fortnox = vi.hoisted(() => ({
   addInvoiceComment: vi.fn(),
 }));
 const sms = vi.hoisted(() => ({ sendSms: vi.fn() }));
+const notifications = vi.hoisted(() => ({ notifyVerificationLink: vi.fn() }));
 
 vi.mock("../src/db/queries", () => db);
 vi.mock("../src/services/openai", () => ({ getAiProvider: () => ai }));
 vi.mock("../src/services/fortnox", () => ({ getFortnoxClient: () => fortnox }));
 vi.mock("../src/services/sms", () => ({ getSmsProvider: () => sms }));
+vi.mock("../src/services/notifications", () => notifications);
 vi.mock("../src/lib/config", () => ({
   config: {
     useRealApis: false,
@@ -137,9 +139,11 @@ describe("analyzeAndPersist — deterministic rules", () => {
     const input = lastAuditInput();
     expect(input.riskLevel).toBe("GREEN");
     expect(input.riskFactors).toEqual([]);
-    // GREEN: no soft-lock, no comment.
+    // GREEN: no soft-lock, no comment, no token, no notification.
     expect(fortnox.setInvoiceStatus).not.toHaveBeenCalled();
     expect(fortnox.addInvoiceComment).not.toHaveBeenCalled();
+    expect(db.setMagicLink).not.toHaveBeenCalled();
+    expect(notifications.notifyVerificationLink).not.toHaveBeenCalled();
   });
 
   it("never calls the AI provider (fully deterministic)", async () => {
@@ -159,9 +163,13 @@ describe("analyzeAndPersist — deterministic rules", () => {
       "NEW_BANKGIRO_DETECTED",
     );
     expect(input.riskFactors[0]!.severity).toBe("RED");
-    // RED: soft-locked + admin notified.
+    // RED: soft-locked + admin notified (token minted, SMS + console notifier).
     expect(fortnox.setInvoiceStatus).toHaveBeenCalledWith(
       expect.objectContaining({ status: "Ej klar" }),
+    );
+    expect(db.setMagicLink).toHaveBeenCalledTimes(1);
+    expect(notifications.notifyVerificationLink).toHaveBeenCalledWith(
+      expect.objectContaining({ riskLevel: "RED" }),
     );
     expect(sms.sendSms).toHaveBeenCalledTimes(1);
     // The changed account is recorded as suspicious.
@@ -180,9 +188,14 @@ describe("analyzeAndPersist — deterministic rules", () => {
     expect(outcome.riskLevel).toBe("YELLOW");
     const input = lastAuditInput();
     expect(input.riskFactors.map((f) => f.code)).toContain("SUSPECTED_DUPLICATE");
-    // YELLOW: silent comment, no soft-lock.
+    // YELLOW: silent comment + token + console notifier, but no soft-lock, no SMS.
     expect(fortnox.addInvoiceComment).toHaveBeenCalledTimes(1);
     expect(fortnox.setInvoiceStatus).not.toHaveBeenCalled();
+    expect(db.setMagicLink).toHaveBeenCalledTimes(1);
+    expect(notifications.notifyVerificationLink).toHaveBeenCalledWith(
+      expect.objectContaining({ riskLevel: "YELLOW" }),
+    );
+    expect(sms.sendSms).not.toHaveBeenCalled();
   });
 
   it("flags a duplicate even when the invoice number is only a formatting variant", async () => {

@@ -6,6 +6,7 @@ import { buildMagicLinkUrl, generateMagicLink } from "../../lib/magic-link";
 import { extractPdfMetadata } from "../../lib/pdf-extractor";
 import { getFortnoxClient } from "./index";
 import { getSmsProvider } from "../sms";
+import { notifyVerificationLink } from "../notifications";
 import {
   bumpDetectedVendorCount,
   findIntegration,
@@ -81,14 +82,28 @@ export type PipelineOutcome =
       reanalyzed: boolean;
     };
 
-// GREEN: nothing. YELLOW: silent comment. RED: soft-lock + magic-link SMS.
+// GREEN: nothing. Both flags (RED + YELLOW) mint a single-use verification token
+// and log the /verify URL via the placeholder notifier. RED additionally
+// soft-locks the invoice and sends the real SMS; YELLOW stays non-blocking
+// (CLAUDE.md §5) and only adds the silent Fortnox comment.
 async function applySideEffects(
   result: DetectionResult,
   invoice: UniversalInvoice,
   tenant: TenantRow,
   auditId: string,
 ): Promise<void> {
+  if (result.riskLevel === "GREEN") return;
+
   const fortnox = getFortnoxClient();
+
+  const link = generateMagicLink();
+  await setMagicLink(auditId, link.tokenHash, link.expiresAt);
+  notifyVerificationLink({
+    tenant,
+    invoice,
+    riskLevel: result.riskLevel,
+    token: link.token,
+  });
 
   if (result.riskLevel === "RED") {
     await fortnox.setInvoiceStatus({
@@ -96,10 +111,6 @@ async function applySideEffects(
       externalInvoiceId: invoice.externalInvoiceId,
       status: SOFT_LOCK_STATUS,
     });
-
-    const link = generateMagicLink();
-    await setMagicLink(auditId, link.tokenHash, link.expiresAt);
-
     await getSmsProvider().sendSms({
       to: tenant.admin_phone,
       body:
@@ -109,13 +120,12 @@ async function applySideEffects(
     return;
   }
 
-  if (result.riskLevel === "YELLOW") {
-    await fortnox.addInvoiceComment({
-      tenantId: tenant.id,
-      externalInvoiceId: invoice.externalInvoiceId,
-      comment: `Shield-ID: ${result.reasoning}`,
-    });
-  }
+  // YELLOW: silent Fortnox comment, no soft-lock.
+  await fortnox.addInvoiceComment({
+    tenantId: tenant.id,
+    externalInvoiceId: invoice.externalInvoiceId,
+    comment: `Shield-ID: ${result.reasoning}`,
+  });
 }
 
 // Best-effort PDF metadata enrichment. The PDF is the authoritative Creator/

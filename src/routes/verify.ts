@@ -11,7 +11,11 @@ import {
   setBankAccountTrust,
   updateInvoiceAuditStatus,
 } from "../db/queries";
-import type { FortnoxWebhookPayload, InvoiceAuditRow } from "../types";
+import type {
+  FortnoxWebhookPayload,
+  InvoiceAuditRow,
+  RiskFactor,
+} from "../types";
 
 export const verifyRouter = Router();
 
@@ -31,6 +35,8 @@ interface VerifyView {
   /** 0–100 integer, derived from the 0.00–1.00 ai_risk_score column. */
   riskScore: number;
   reasoning: string;
+  /** Structured deterministic rule hits, straight from the risk_factors JSONB. */
+  riskFactors: RiskFactor[];
 }
 
 // Vendor name/org are not columns on invoice_audits — recover them by adapting
@@ -75,6 +81,7 @@ function buildView(audit: InvoiceAuditRow): VerifyView {
     bankNumber,
     riskScore: Math.round((audit.ai_risk_score ?? 0) * 100),
     reasoning: audit.ai_reasoning ?? "Ingen motivering tillgänglig.",
+    riskFactors: audit.risk_factors ?? [],
   };
 }
 
@@ -150,6 +157,35 @@ function riskTheme(level: InvoiceAuditRow["risk_level"]): RiskTheme {
   };
 }
 
+// Per-factor chip palette, by the factor's own severity (independent of the
+// invoice's overall risk level).
+function factorChipClasses(severity: RiskFactor["severity"]): string {
+  if (severity === "RED") return "border-red-200 bg-red-50 text-red-700";
+  if (severity === "YELLOW")
+    return "border-amber-200 bg-amber-50 text-amber-700";
+  return "border-slate-200 bg-slate-50 text-slate-600";
+}
+
+// The structured deterministic rule hits (risk_factors JSONB). Omitted entirely
+// when no factors fired.
+function riskFactorsBlock(factors: VerifyView["riskFactors"]): string {
+  if (factors.length === 0) return "";
+  const items = factors
+    .map(
+      (factor) => `
+      <li class="flex items-start gap-2 rounded-lg border ${factorChipClasses(factor.severity)} p-2.5">
+        <span class="mt-0.5 rounded px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide">${escapeHtml(factor.severity)}</span>
+        <span class="text-sm leading-relaxed">${escapeHtml(factor.description)}</span>
+      </li>`,
+    )
+    .join("");
+  return `
+    <div class="mt-4">
+      <span class="text-xs uppercase tracking-wide text-slate-400">Riskfaktorer</span>
+      <ul class="mt-1 grid gap-2">${items}</ul>
+    </div>`;
+}
+
 // Invoice facts: vendor, amount, currency, invoice no. and bankgiro/plusgiro.
 function invoiceDetails(view: VerifyView): string {
   return `
@@ -179,7 +215,8 @@ function invoiceDetails(view: VerifyView): string {
     <div>
       <span class="text-xs uppercase tracking-wide text-slate-400">AI Granskningsrapport</span>
       <p class="mt-1 rounded-lg border border-slate-100 bg-slate-50 p-3 text-sm leading-relaxed text-slate-600">${escapeHtml(view.reasoning)}</p>
-    </div>`;
+    </div>
+    ${riskFactorsBlock(view.riskFactors)}`;
 }
 
 // Pending flag: risk banner, invoice card, and the single-use action form.
@@ -358,7 +395,14 @@ verifyRouter.post("/action", async (req, res) => {
       return redirectToView(res, token);
     }
 
-    // Block: leave the soft-lock in place and mark the account suspicious.
+    // Block: ensure the invoice is soft-locked — a YELLOW flag was never locked
+    // up front, and re-asserting "Ej klar" on an already-locked RED is a no-op.
+    // Then mark the account suspicious.
+    await fortnox.setInvoiceStatus({
+      tenantId: audit.tenant_id,
+      externalInvoiceId: audit.external_invoice_id,
+      status: SOFT_LOCK_STATUS,
+    });
     await updateInvoiceAuditStatus(audit.id, "blocked");
     if (audit.vendor_id) {
       await setBankAccountTrust(
