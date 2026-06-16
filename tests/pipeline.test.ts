@@ -222,3 +222,53 @@ describe("analyzeAndPersist — deterministic rules", () => {
     );
   });
 });
+
+describe("analyzeAndPersist — AI semantic layer (useAi: true)", () => {
+  it("persists the AI risk factor and soft-locks on semantic fraud", async () => {
+    ai.assessInvoiceRisk.mockResolvedValue({
+      riskLevel: "RED",
+      riskFactors: [
+        {
+          code: "SEMANTIC_FRAUD_SUSPECTED",
+          description:
+            "Domänförnyelse från en avsändare som inte är registraren.",
+        },
+      ],
+      reasoning: "Kataloghaj.",
+    });
+
+    const outcome = await analyzeAndPersist(
+      invoice({
+        lineItems: [
+          { description: "Domänregistrering .com", quantity: 1, unitPrice: 4900 },
+        ],
+      }),
+      TENANT,
+      { useAi: true },
+    );
+
+    expect(outcome.riskLevel).toBe("RED");
+    expect(ai.assessInvoiceRisk).toHaveBeenCalledTimes(1);
+    const input = lastAuditInput();
+    expect(input.riskLevel).toBe("RED");
+    expect(input.riskFactors.map((factor) => factor.code)).toContain(
+      "SEMANTIC_FRAUD_SUSPECTED",
+    );
+    // RED → soft-locked + admin notified.
+    expect(fortnox.setInvoiceStatus).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "Ej klar" }),
+    );
+    expect(sms.sendSms).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to the deterministic verdict when the AI call fails", async () => {
+    ai.assessInvoiceRisk.mockRejectedValue(new Error("openai timeout"));
+
+    const outcome = await analyzeAndPersist(invoice(), TENANT, { useAi: true });
+
+    // Deterministic signals are clean here, so the failure degrades to GREEN.
+    expect(outcome.riskLevel).toBe("GREEN");
+    expect(lastAuditInput().riskFactors).toEqual([]);
+    expect(fortnox.setInvoiceStatus).not.toHaveBeenCalled();
+  });
+});

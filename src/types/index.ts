@@ -21,6 +21,15 @@ export interface UniversalInvoiceBankAccount {
   number: string;
 }
 
+// A single invoice line, normalized from the platform's rows. Supplier-invoice
+// rows are accounting rows, so `description` is their free text and quantity/
+// unitPrice are frequently absent — both stay optional.
+export interface UniversalInvoiceLineItem {
+  description: string;
+  quantity?: number;
+  unitPrice?: number;
+}
+
 export interface PdfMetadata {
   creator?: string;
   producer?: string;
@@ -37,6 +46,8 @@ export interface UniversalInvoice {
   currency: string;
   invoiceDate?: string;
   dueDate?: string;
+  /** Normalized invoice rows, when the source exposes them. Fuels semantic AI analysis. */
+  lineItems?: UniversalInvoiceLineItem[];
   pdfMetadata?: PdfMetadata;
   /** The untranslated platform payload, retained for the audit trail. */
   rawPayload: unknown;
@@ -57,10 +68,26 @@ export interface AiAssessmentInput {
   };
 }
 
+// The semantic fraud patterns the AI layer reports, as stable machine codes.
+export type AiFraudCode =
+  | "SEMANTIC_FRAUD_SUSPECTED"
+  | "VAGUE_LINE_ITEMS"
+  | "LOOKALIKE_BRAND";
+
+export interface AiRiskFactor {
+  code: AiFraudCode;
+  description: string;
+}
+
 export interface AiRiskAssessment {
-  /** 0.00–1.00 — stored in invoice_audits.ai_risk_score (NUMERIC(4,2)). */
-  riskScore: number;
   riskLevel: RiskLevel;
+  /** Structured semantic findings; empty when the invoice looks legitimate. */
+  riskFactors?: AiRiskFactor[];
+  /**
+   * 0.00–1.00 — stored in invoice_audits.ai_risk_score (NUMERIC(4,2)). Optional:
+   * the semantic provider omits it and the engine derives a score from riskLevel.
+   */
+  riskScore?: number;
   reasoning: string;
 }
 
@@ -184,6 +211,17 @@ export interface FortnoxSupplierInvoicePage {
 }
 
 // ─── Fortnox inbound payloads ─────────────────────────────────────────────────
+// A single supplier-invoice row. These are accounting rows: free text lives in
+// TransactionInformation. Fields are defensive optionals — Fortnox omits most.
+export interface FortnoxSupplierInvoiceRow {
+  TransactionInformation?: string;
+  Description?: string;
+  ItemDescription?: string;
+  Quantity?: number;
+  Price?: number;
+  Total?: number;
+}
+
 // Subset of the Fortnox supplier-invoice shape used by the adapter.
 export interface FortnoxSupplierInvoice {
   GivenNumber: string;
@@ -200,6 +238,7 @@ export interface FortnoxSupplierInvoice {
   BankAccount?: string;
   PdfCreator?: string;
   PdfProducer?: string;
+  SupplierInvoiceRows?: FortnoxSupplierInvoiceRow[];
 }
 
 export interface FortnoxWebhookPayload {

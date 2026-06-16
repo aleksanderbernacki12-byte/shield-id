@@ -290,6 +290,7 @@ fortnoxRouter.post(
       const invoice = adaptFortnoxSupplierInvoice(raw, tenant.id);
       const outcome = await analyzeAndPersist(invoice, tenant, {
         reanalyze: changed,
+        useAi: true,
       });
 
       if (outcome.status !== "paused") {

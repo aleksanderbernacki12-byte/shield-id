@@ -10,6 +10,7 @@ import {
   listPdfFingerprints,
 } from "../../db/queries";
 import { getAiProvider } from "../../services/openai";
+import { logger } from "../../lib/logger";
 import { evaluateRisk, pdfMatchesFraudTool } from "../risk/rules";
 
 // The core engine. Operates ONLY on UniversalInvoice + vendor history from the
@@ -74,23 +75,32 @@ export async function analyzeInvoice(
     return evaluateRisk(signals);
   }
 
-  const ai = await getAiProvider().assessInvoiceRisk({
-    invoice,
-    knownBankAccounts: bankAccounts.map((account) => ({
-      type: account.account_type,
-      number: account.account_number,
-      trustLevel: account.trust_level,
-    })),
-    historicalAverageAmount: avgAmount,
-    knownPdfFingerprints: pdfFingerprints.map((fingerprint) => ({
-      creator: fingerprint.creator ?? undefined,
-      producer: fingerprint.producer ?? undefined,
-    })),
-    layoutHistory: {
-      previouslyBlocked: signals.layoutPreviouslyBlocked,
-      reusedByOtherVendor: signals.layoutReusedByOtherVendor,
-    },
-  });
-
-  return evaluateRisk(signals, ai);
+  // AI semantic layer. Fail-safe: any OpenAI error (timeout, parse, outage) must
+  // not take down analysis — log it and fall back to the deterministic verdict.
+  try {
+    const ai = await getAiProvider().assessInvoiceRisk({
+      invoice,
+      knownBankAccounts: bankAccounts.map((account) => ({
+        type: account.account_type,
+        number: account.account_number,
+        trustLevel: account.trust_level,
+      })),
+      historicalAverageAmount: avgAmount,
+      knownPdfFingerprints: pdfFingerprints.map((fingerprint) => ({
+        creator: fingerprint.creator ?? undefined,
+        producer: fingerprint.producer ?? undefined,
+      })),
+      layoutHistory: {
+        previouslyBlocked: signals.layoutPreviouslyBlocked,
+        reusedByOtherVendor: signals.layoutReusedByOtherVendor,
+      },
+    });
+    return evaluateRisk(signals, ai);
+  } catch (error) {
+    logger.error(
+      { err: error, externalInvoiceId: invoice.externalInvoiceId },
+      "AI assessment failed — falling back to the deterministic verdict",
+    );
+    return evaluateRisk(signals);
+  }
 }

@@ -1,8 +1,10 @@
 import type {
   FortnoxSupplierInvoice,
+  FortnoxSupplierInvoiceRow,
   FortnoxWebhookPayload,
   UniversalInvoice,
   UniversalInvoiceBankAccount,
+  UniversalInvoiceLineItem,
 } from "../types";
 
 /** Strip spaces/dashes so account comparisons are stable across formatting. */
@@ -26,6 +28,28 @@ function resolveBankAccount(
     };
   // No payment target means we cannot risk-assess the destination — reject upstream.
   throw new Error(`Fortnox invoice ${inv.GivenNumber} has no bank account`);
+}
+
+// Normalizes Fortnox accounting rows into line items. The free-text description
+// lives in TransactionInformation; rows with no usable text are dropped. Returns
+// undefined (not []) when the source carries no rows, so the engine can tell
+// "no line-item data" apart from "an invoice with empty rows".
+function mapLineItems(
+  rows: FortnoxSupplierInvoiceRow[] | undefined,
+): UniversalInvoiceLineItem[] | undefined {
+  if (!rows || rows.length === 0) return undefined;
+  const items: UniversalInvoiceLineItem[] = [];
+  for (const row of rows) {
+    const description =
+      row.TransactionInformation ?? row.Description ?? row.ItemDescription;
+    if (!description) continue;
+    items.push({
+      description,
+      quantity: row.Quantity,
+      unitPrice: row.Price,
+    });
+  }
+  return items.length > 0 ? items : undefined;
 }
 
 // Translates a single Fortnox SupplierInvoice object (as returned by the REST API
@@ -53,6 +77,7 @@ export function adaptFortnoxSupplierInvoice(
     currency: inv.Currency ?? "SEK",
     invoiceDate: inv.InvoiceDate,
     dueDate: inv.DueDate,
+    lineItems: mapLineItems(inv.SupplierInvoiceRows),
     pdfMetadata: hasPdfMetadata
       ? { creator: inv.PdfCreator, producer: inv.PdfProducer }
       : undefined,

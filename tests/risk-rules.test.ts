@@ -113,6 +113,57 @@ describe('evaluateRisk', () => {
       expect(red.aiRiskScore).toBe(0.9);
     });
   });
+
+  describe('AI semantic merge', () => {
+    it('merges the AI riskFactors and escalates to the AI level', () => {
+      const ai: AiRiskAssessment = {
+        riskLevel: 'RED',
+        riskFactors: [
+          { code: 'LOOKALIKE_BRAND', description: 'Liknar Bolagsverket.' },
+        ],
+        reasoning: 'Lookalike.',
+      };
+
+      const result = evaluateRisk(safeSignals, ai);
+
+      expect(result.riskLevel).toBe('RED');
+      expect(result.riskFactors).toEqual([
+        expect.objectContaining({ code: 'LOOKALIKE_BRAND', severity: 'RED' }),
+      ]);
+    });
+
+    it('derives aiRiskScore from the final level when the AI omits a score', () => {
+      const ai: AiRiskAssessment = {
+        riskLevel: 'YELLOW',
+        riskFactors: [{ code: 'VAGUE_LINE_ITEMS', description: 'Vagt.' }],
+        reasoning: 'Vagt.',
+      };
+
+      const result = evaluateRisk(safeSignals, ai);
+
+      expect(result.riskLevel).toBe('YELLOW');
+      expect(result.aiRiskScore).toBe(0.5);
+    });
+
+    it('keeps both deterministic and AI factors', () => {
+      const ai: AiRiskAssessment = {
+        riskLevel: 'YELLOW',
+        riskFactors: [{ code: 'VAGUE_LINE_ITEMS', description: 'Vagt.' }],
+        reasoning: 'Vagt.',
+      };
+
+      const result = evaluateRisk(
+        { ...safeSignals, bankAccountChanged: true },
+        ai,
+      );
+
+      // Deterministic RED bankgiro wins the level; both factor sets persist.
+      expect(result.riskLevel).toBe('RED');
+      const codes = result.riskFactors.map((factor) => factor.code);
+      expect(codes).toContain('NEW_BANKGIRO_DETECTED');
+      expect(codes).toContain('VAGUE_LINE_ITEMS');
+    });
+  });
 });
 
 describe('stripSeparators', () => {

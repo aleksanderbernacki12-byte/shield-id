@@ -136,6 +136,7 @@ describe("POST /fortnox/webhooks/supplier-invoices", () => {
     });
     expect(analyze).toHaveBeenCalledWith(expect.anything(), TENANT, {
       reanalyze: false,
+      useAi: true,
     });
     expect(setInvoiceAnalysisStatus).toHaveBeenCalledWith(
       TENANT.id,
@@ -154,6 +155,7 @@ describe("POST /fortnox/webhooks/supplier-invoices", () => {
 
     expect(analyze).toHaveBeenCalledWith(expect.anything(), TENANT, {
       reanalyze: true,
+      useAi: true,
     });
   });
 
@@ -177,6 +179,7 @@ describe("POST /fortnox/webhooks/supplier-invoices", () => {
     expect(res.body).toEqual({ status: "ok", outcome: "cached" });
     expect(analyze).toHaveBeenCalledWith(expect.anything(), TENANT, {
       reanalyze: false,
+      useAi: true,
     });
   });
 

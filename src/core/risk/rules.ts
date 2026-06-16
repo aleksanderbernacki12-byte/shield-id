@@ -160,16 +160,27 @@ export function evaluateRisk(
   }
 
   const riskLevel = escalate(ruleLevel, ai.riskLevel);
+  // Score: trust the model's number when given, else derive from the final level.
+  const aiRiskScore = ai.riskScore ?? DETERMINISTIC_SCORE[riskLevel];
+
+  // The AI's semantic findings join the deterministic factors and persist into
+  // invoice_audits.risk_factors. Each takes the AI's overall level as its severity.
+  const aiFactors: RiskFactor[] = (ai.riskFactors ?? []).map((factor) => ({
+    code: factor.code,
+    severity: ai.riskLevel,
+    description: factor.description,
+  }));
+
   reasons.push(
-    `AI (${ai.riskLevel}, score ${ai.riskScore.toFixed(2)}): ${ai.reasoning}`,
+    `AI (${ai.riskLevel}, score ${aiRiskScore.toFixed(2)}): ${ai.reasoning}`,
   );
 
   return {
     riskLevel,
-    aiRiskScore: ai.riskScore,
+    aiRiskScore,
     reasoning: reasons.join(" "),
     signals,
-    riskFactors,
+    riskFactors: [...riskFactors, ...aiFactors],
   };
 }
 

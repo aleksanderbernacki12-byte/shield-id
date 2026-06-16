@@ -35,14 +35,15 @@ function isoDaysAgo(days: number): string {
   return new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
 }
 
-// Runs the deterministic engine (no AI) plus the duplicate check, composing the
-// final risk level + structured risk factors. This is the single analysis step the
-// pipeline persists.
-async function runDeterministicAnalysis(
+// Runs the detection engine (deterministic signals, plus the AI semantic layer
+// when useAi is set) and the duplicate check, composing the final risk level +
+// structured risk factors. This is the single analysis step the pipeline persists.
+async function runAnalysis(
   invoice: UniversalInvoice,
   vendorId: string,
+  useAi: boolean,
 ): Promise<DetectionResult> {
-  const detection = await analyzeInvoice(invoice, vendorId, { useAi: false });
+  const detection = await analyzeInvoice(invoice, vendorId, { useAi });
 
   const recent = await findRecentInvoicesForVendor(
     invoice.tenantId,
@@ -192,7 +193,7 @@ async function recordHistory(
 export async function analyzeAndPersist(
   invoice: UniversalInvoice,
   tenant: TenantRow,
-  opts: { reanalyze?: boolean } = {},
+  opts: { reanalyze?: boolean; useAi?: boolean } = {},
 ): Promise<PipelineOutcome> {
   const cached = await findCachedAudit(tenant.id, invoice.externalInvoiceId);
   if (cached && !opts.reanalyze) {
@@ -220,7 +221,11 @@ export async function analyzeAndPersist(
   });
 
   const enrichedInvoice = await enrichWithPdf(invoice, tenant.id);
-  const result = await runDeterministicAnalysis(enrichedInvoice, vendor.id);
+  const result = await runAnalysis(
+    enrichedInvoice,
+    vendor.id,
+    opts.useAi ?? false,
+  );
 
   // Re-analysis of a changed invoice: UPDATE the existing audit in place (never
   // DELETE — stays within the append-only invariant), re-record history, and

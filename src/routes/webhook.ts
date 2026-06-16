@@ -47,7 +47,7 @@ webhookRouter.post("/fortnox", async (req, res) => {
     // The full analysis pipeline (idempotency → paused gate → analyze → audit →
     // side effects) lives in analyzeAndPersist, shared with the notification
     // webhook and the background sync.
-    const outcome = await analyzeAndPersist(invoice, tenant);
+    const outcome = await analyzeAndPersist(invoice, tenant, { useAi: true });
 
     if (outcome.status === "cached") {
       logger.info(

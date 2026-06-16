@@ -158,7 +158,12 @@ async function runCase(
   const ms = Date.now() - started;
 
   console.log(`\nriskLevel:  ${result.riskLevel}`);
-  console.log(`riskScore:  ${result.riskScore.toFixed(2)}`);
+  if (result.riskScore !== undefined) {
+    console.log(`riskScore:  ${result.riskScore.toFixed(2)}`);
+  }
+  console.log(
+    `factors:    ${(result.riskFactors ?? []).map((factor) => factor.code).join(", ") || "(inga)"}`,
+  );
   console.log(`reasoning:  ${result.reasoning}`);
   console.log(`(svarstid ${ms} ms, modell ${config.openai.model})`);
 

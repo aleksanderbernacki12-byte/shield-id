@@ -1,60 +1,110 @@
 import OpenAI from "openai";
 import type {
   AiAssessmentInput,
+  AiFraudCode,
   AiProvider,
   AiRiskAssessment,
+  AiRiskFactor,
   RiskLevel,
+  UniversalInvoice,
 } from "../../types";
 import type { OpenAiConfig } from "../../lib/config";
 import { logger } from "../../lib/logger";
 
+// Exact structure the model must return (CLAUDE.md §2 — Structured Outputs).
 const RISK_SCHEMA = {
-  name: "invoice_risk_assessment",
+  name: "semantic_fraud_assessment",
   strict: true,
   schema: {
     type: "object",
     additionalProperties: false,
-    required: ["riskLevel", "riskScore", "reasoning"],
+    required: ["riskLevel", "riskFactors"],
     properties: {
       riskLevel: { type: "string", enum: ["GREEN", "YELLOW", "RED"] },
-      riskScore: {
-        type: "number",
-        description: "0.0 (safe) to 1.0 (certain fraud)",
+      riskFactors: {
+        type: "array",
+        items: {
+          type: "object",
+          additionalProperties: false,
+          required: ["code", "description"],
+          properties: {
+            code: {
+              type: "string",
+              enum: [
+                "SEMANTIC_FRAUD_SUSPECTED",
+                "VAGUE_LINE_ITEMS",
+                "LOOKALIKE_BRAND",
+              ],
+            },
+            description: { type: "string" },
+          },
+        },
       },
-      reasoning: { type: "string" },
     },
   },
 } as const;
 
 const SYSTEM_PROMPT =
-  "You are a fraud-detection engine for Swedish B2B supplier invoices. " +
-  "Your task is to detect vendor-infiltration and invoice fraud. " +
-  "Analyse the invoice data and vendor history provided, then respond ONLY " +
-  "with the structured JSON schema — no prose outside the schema fields.\n\n" +
-  "Key signals to weigh:\n" +
-  "1. BANK ACCOUNT: A changed Bankgiro, Plusgiro, or IBAN that does not appear " +
-  "   in the vendor's known-account history is the strongest individual RED signal.\n" +
-  "2. PDF METADATA (Creator / Producer): Cross-reference the value against the " +
-  "   vendor's expected document origin. A legitimate Fortnox or Visma invoice " +
-  "   carries that system's name in the metadata. Flag RED if the metadata instead " +
-  "   shows a design tool (Canva, Figma, Adobe Illustrator, Affinity Publisher, " +
-  "   Inkscape, Scribus) or a bare PDF library (wkhtmltopdf, TCPDF, FPDF, jsPDF, " +
-  "   Puppeteer, Playwright, ReportLab, WeasyPrint, dompdf, mPDF). These tools are " +
-  "   never used by real accounting platforms.\n" +
-  "3. AMOUNT ANOMALY: An invoice materially above the vendor's historical average " +
-  "   warrants YELLOW unless another signal makes it RED.\n" +
-  "4. NEW VENDOR: Treat first-invoice vendors with elevated suspicion, especially " +
-  "   when combined with any other anomaly.\n" +
-  "5. TEMPLATE ABUSE (layoutHistory): The invoice's PDF layout is fingerprinted and " +
-  "   compared against this tenant's history. If layoutHistory.previouslyBlocked is " +
-  "   true, this exact template was on an invoice an admin already BLOCKED for fraud — " +
-  "   the fraudster has only changed the company name; flag RED. If " +
-  "   layoutHistory.reusedByOtherVendor is true, two distinct vendors are sending the " +
-  "   identical unique text structure; flag at least YELLOW and call for manual review, " +
-  "   unless it is plausibly a generic standard template.\n\n" +
-  "Risk levels: GREEN = matches expected patterns; YELLOW = anomaly worth noting " +
-  "but not blocking; RED = strong fraud indicator, soft-lock the invoice. " +
-  "Set riskScore to a value between 0.0 (certainly safe) and 1.0 (certainly fraud).";
+  "Du är en cynisk, forensisk revisor specialiserad på svenska fakturabedrägerier, " +
+  "tränad på mönstren i Svensk Handels varningslista. Din enda uppgift är att läsa " +
+  "fakturatexten (leverantörsnamn, belopp, betalningstid och fakturarader) och avgöra " +
+  "om den är en bluffaktura. Svara ENDAST enligt det strukturerade JSON-schemat — ingen " +
+  "prosa utanför fälten. Beskrivningarna ska vara på svenska, tydliga och pedagogiska.\n\n" +
+  "Leta efter exakt dessa tre semantiska varningsflaggor:\n" +
+  "1. SEMANTIC_FRAUD_SUSPECTED (kataloghajar): Diffusa, lågvärdiga tjänster som gömmer sig " +
+  "bakom officiella eller tvingande termer — t.ex. 'Årlig indexuppdatering', 'Registrering " +
+  "i företagsdatabas', 'Domänförnyelse .com' (där avsändaren inte är den verkliga " +
+  "registraren). Klassisk katalog-/registerbluff.\n" +
+  "2. VAGUE_LINE_ITEMS (vaghet + press): Fakturarader utan specifikation ('Konsulttjänster " +
+  "enligt överenskommelse') i kombination med ovanligt kort betalningstid (ca 2–5 dagar) " +
+  "eller hot om omedelbart inkasso i texten.\n" +
+  "3. LOOKALIKE_BRAND (namnhjälp): Leverantörsnamn som medvetet stavats fel eller efterliknar " +
+  "kända myndigheter eller storföretag — t.ex. 'Bolagsverket AB', 'Skatterevisorer i Sverige'. " +
+  "VIKTIGT: Rödflagga eller varna ALDRIG för en riktig, legitim svensk myndighet när avsändaren " +
+  "heter EXAKT myndighetens namn (t.ex. 'Skatteverket', 'Bolagsverket', 'PRV', 'Patent- och " +
+  "registreringsverket', 'Kronofogden'). En äkta myndighet är aldrig LOOKALIKE_BRAND. Fäll endast " +
+  "utslag när namnet är ett FÖRSÖK ATT IMITERA en myndighet med avvikande tillägg eller förändring " +
+  "(t.ex. 'Bolagsverket AB', 'Skatte- och bolagsregistret', 'Skatteverket Sverige AB').\n\n" +
+  "Var KONSERVATIV: om fakturan ser ut som en helt vanlig, legitim affärstransaktion ska du " +
+  "svara GREEN med en tom riskFactors-array. Flagga bara det du faktiskt kan motivera. " +
+  "RED = stark bluffindikator (lås fakturan); YELLOW = avvikelse värd en tyst varning; " +
+  "GREEN = ser legitim ut.";
+
+/** Whole days between invoice date and due date, or null when either is absent. */
+function paymentTermDays(invoice: UniversalInvoice): number | null {
+  if (!invoice.invoiceDate || !invoice.dueDate) return null;
+  const from = new Date(invoice.invoiceDate).getTime();
+  const to = new Date(invoice.dueDate).getTime();
+  if (Number.isNaN(from) || Number.isNaN(to)) return null;
+  return Math.round((to - from) / (24 * 60 * 60 * 1000));
+}
+
+/** Flattens the invoice rows into one human-readable block for the prompt. */
+function lineItemsText(invoice: UniversalInvoice): string {
+  if (!invoice.lineItems || invoice.lineItems.length === 0) {
+    return "(inga fakturarader tillgängliga)";
+  }
+  return invoice.lineItems
+    .map((item) => {
+      const qty = item.quantity !== undefined ? ` × ${item.quantity}` : "";
+      const price = item.unitPrice !== undefined ? ` @ ${item.unitPrice}` : "";
+      return `- ${item.description}${qty}${price}`;
+    })
+    .join("\n");
+}
+
+// The focused payload the semantic prompt reasons over — supplier name, amount,
+// payment term and line items (CLAUDE.md: deterministic engine owns bank/PDF).
+function buildUserContent(invoice: UniversalInvoice): string {
+  const term = paymentTermDays(invoice);
+  return JSON.stringify({
+    supplier_name: invoice.vendor.name,
+    total_amount: invoice.amount,
+    currency: invoice.currency,
+    payment_term_days: term,
+    line_items: lineItemsText(invoice),
+  });
+}
 
 export class OpenAiProvider implements AiProvider {
   private readonly client: OpenAI;
@@ -70,7 +120,7 @@ export class OpenAiProvider implements AiProvider {
       model: this.model,
       messages: [
         { role: "system", content: SYSTEM_PROMPT },
-        { role: "user", content: JSON.stringify(input) },
+        { role: "user", content: buildUserContent(input.invoice) },
       ],
       response_format: { type: "json_schema", json_schema: RISK_SCHEMA },
     });
@@ -82,22 +132,26 @@ export class OpenAiProvider implements AiProvider {
 
     const parsed = JSON.parse(content) as {
       riskLevel: RiskLevel;
-      riskScore: number;
-      reasoning: string;
+      riskFactors: { code: AiFraudCode; description: string }[];
     };
+
+    const riskFactors: AiRiskFactor[] = parsed.riskFactors ?? [];
 
     logger.debug(
       {
         externalInvoiceId: input.invoice.externalInvoiceId,
         riskLevel: parsed.riskLevel,
+        factorCount: riskFactors.length,
       },
-      "OpenAI risk assessment",
+      "OpenAI semantic risk assessment",
     );
 
     return {
       riskLevel: parsed.riskLevel,
-      riskScore: Math.min(1, Math.max(0, parsed.riskScore)),
-      reasoning: parsed.reasoning,
+      riskFactors,
+      reasoning:
+        riskFactors.map((factor) => factor.description).join(" ") ||
+        "Inga semantiska bedrägeriindikatorer.",
     };
   }
 }
