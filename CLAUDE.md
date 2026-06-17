@@ -101,6 +101,16 @@ Schema invariants (enforced in 0001_init.sql):
 - **Test runner:** **Vitest** (fast, native TS/ESM). Run with `npm test`. Config lives in `vitest.config.ts` (or `vite.config.ts`).
 - **OpenAI Mock:** Provide a local mock for the OpenAI service. When `NODE_ENV=development`, intercept the request and return a simulated `GREEN`/`YELLOW`/`RED` based on hardcoded trigger words or amounts (e.g. amount `999999` → `RED`).
 - **Fortnox Sandbox:** Mock all outgoing PUT/POST to Fortnox (`/supplierinvoices/{id}`) during development unless `USE_REAL_APIS=true`. The API base URL is configurable via `FORTNOX_API_BASE_URL` for sandbox runs, and `scripts/smoke-test-sandbox.ts` (`npm run smoke:sandbox`) does read-only live calls. **Verified Fortnox specifics:** supplier invoices have no `sortby` field (don't sort the list) and no `/pdf` endpoint — the source file is fetched via `SupplierInvoiceFileConnections` → `/inbox/{FileId}`, which requires the `connectfile` OAuth scope.
+- **IMPORTANT — local DB runs need a Supabase override:** `npm test` (Vitest) mocks the Supabase client and every external service, so it needs no override. But anything that hits the **real** Supabase client — `npm run dev`, the `scripts/*` helpers, or sending a test webhook through the running app — reads `SUPABASE_URL`/keys from `.env`, and **the default `.env` points at the remote/hosted project**. To exercise the pipeline end-to-end against a local DB you must override those vars to point at the local `supabase` stack. **Override via exported env vars — never edit `.env`** (keeps the remote creds intact and prevents accidental writes to the shared/prod DB). This is safe because `process.loadEnvFile()` does **not** override vars already set in `process.env`, so exports win:
+  ```bash
+  supabase start                         # boot the local stack (Postgres on 54322)
+  eval "$(supabase status -o env)"       # exposes $API_URL, $SERVICE_ROLE_KEY, $ANON_KEY
+  SUPABASE_URL="$API_URL" \
+  SUPABASE_SERVICE_ROLE_KEY="$SERVICE_ROLE_KEY" \
+  SUPABASE_ANON_KEY="$ANON_KEY" \
+    npm run dev                          # app now talks to the LOCAL DB; .env untouched
+  ```
+  The local DB starts empty (migrations only, no seed) — insert a `tenants` row (and a `vendors` + `vendor_bank_accounts` row to exercise the `bankAccountChanged` rule) before sending a webhook, or the handler returns `404 unknown tenant`. A separate `.env.test` pointed at the local stack is a fine alternative if you prefer not to export each time. Tear down with `supabase stop`.
 
 ## 11. Environment Variables
 Document every variable in `.env.example` (the canonical list). Never commit real secrets. Current set:
