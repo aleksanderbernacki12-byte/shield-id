@@ -28,6 +28,7 @@ function baseConfig(over: Partial<AppConfig> = {}): AppConfig {
     sync: { historicalDays: 90, pageSize: 100, throttleMs: 0, stuckMinutes: 10 },
     magicLinkSecret: "magic",
     cronSecret: "cron",
+    supportEmail: "",
     ...over,
   };
 }

@@ -1,5 +1,6 @@
 import { Router } from "express";
 import type { Response } from "express";
+import { config } from "../lib/config";
 import { logger } from "../lib/logger";
 import { hashToken, isExpired } from "../lib/magic-link";
 import { adaptFortnoxInvoice } from "../adapters/fortnox";
@@ -30,6 +31,8 @@ interface VerifyView {
   invoiceNumber: string;
   amount: number | null;
   currency: string;
+  /** ISO date (YYYY-MM-DD) from the adapted invoice, or null when absent. */
+  dueDate: string | null;
   bankLabel: string;
   bankNumber: string;
   /** 0–100 integer, derived from the 0.00–1.00 ai_risk_score column. */
@@ -47,6 +50,7 @@ function buildView(audit: InvoiceAuditRow): VerifyView {
   let orgNumber = "–";
   let amount = audit.amount !== null ? Number(audit.amount) : null;
   let currency = audit.currency ?? "SEK";
+  let dueDate: string | null = null;
   let bankLabel = "Konto";
   let bankNumber = "–";
 
@@ -59,6 +63,7 @@ function buildView(audit: InvoiceAuditRow): VerifyView {
     if (universal.vendor.orgNumber) orgNumber = universal.vendor.orgNumber;
     if (amount === null) amount = universal.amount;
     if (!audit.currency) currency = universal.currency;
+    if (universal.dueDate) dueDate = universal.dueDate;
     if (universal.bankAccount.number) {
       bankLabel = bankAccountLabel(universal.bankAccount.type);
       bankNumber = universal.bankAccount.number;
@@ -77,6 +82,7 @@ function buildView(audit: InvoiceAuditRow): VerifyView {
     invoiceNumber: audit.external_invoice_id,
     amount,
     currency,
+    dueDate,
     bankLabel,
     bankNumber,
     riskScore: Math.round((audit.ai_risk_score ?? 0) * 100),
@@ -95,6 +101,42 @@ function formatAmount(amount: number | null): string {
     }).format(amount);
   } catch {
     return String(amount);
+  }
+}
+
+// sv-SE calendar date (YYYY-MM-DD → 2026-06-17). Returns a dash when missing or
+// unparseable rather than rendering "Invalid Date".
+function formatDate(iso: string | null): string {
+  if (!iso) return "–";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "–";
+  try {
+    return new Intl.DateTimeFormat("sv-SE", {
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(date);
+  } catch {
+    return iso;
+  }
+}
+
+// sv-SE date + time (2026-06-17 14:32) for the "handled at" stamp on the result
+// pages. Same null/NaN guarding as formatDate.
+function formatDateTime(iso: string | null): string {
+  if (!iso) return "–";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "–";
+  try {
+    return new Intl.DateTimeFormat("sv-SE", {
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(date);
+  } catch {
+    return iso;
   }
 }
 
@@ -157,6 +199,35 @@ function riskTheme(level: InvoiceAuditRow["risk_level"]): RiskTheme {
   };
 }
 
+// The page's lifecycle state, used to drive the header status badge. `pending`
+// carries the risk level so the badge tints red for RED and amber for YELLOW.
+type PageState =
+  | { kind: "pending"; level: InvoiceAuditRow["risk_level"] }
+  | { kind: "blocked" }
+  | { kind: "approved" };
+
+// A pill rendered directly under the brand header that states, at a glance, what
+// the admin is looking at: still needs review, already blocked, or already
+// approved. Mirrors the operator-visible signal in the SMS.
+function statusBadge(state: PageState): string {
+  let classes: string;
+  let text: string;
+  if (state.kind === "blocked") {
+    classes = "border-red-200 bg-red-50 text-red-700";
+    text = "🛑 Blockerad / Låst";
+  } else if (state.kind === "approved") {
+    classes = "border-emerald-200 bg-emerald-50 text-emerald-700";
+    text = "✓ Godkänd & upplåst";
+  } else {
+    classes =
+      state.level === "RED"
+        ? "border-red-200 bg-red-50 text-red-700"
+        : "border-amber-200 bg-amber-50 text-amber-700";
+    text = "⚠️ Granskning krävs";
+  }
+  return `<div class="-mt-1 mb-5"><span class="inline-flex items-center gap-1.5 rounded-full border ${classes} px-2.5 py-1 text-xs font-semibold">${text}</span></div>`;
+}
+
 // Per-factor chip palette, by the factor's own severity (independent of the
 // invoice's overall risk level).
 function factorChipClasses(severity: RiskFactor["severity"]): string {
@@ -197,11 +268,11 @@ function invoiceDetails(view: VerifyView): string {
     <dl class="my-4 grid grid-cols-2 gap-x-4 gap-y-3 border-y border-slate-100 py-4">
       <div>
         <dt class="text-xs uppercase tracking-wide text-slate-400">Belopp</dt>
-        <dd class="text-base font-bold text-slate-900">${escapeHtml(formatAmount(view.amount))}</dd>
+        <dd class="text-base font-bold text-slate-900">${escapeHtml(formatAmount(view.amount))}${view.amount !== null ? ` <span class="text-sm font-semibold text-slate-500">${escapeHtml(view.currency)}</span>` : ""}</dd>
       </div>
       <div class="text-right">
-        <dt class="text-xs uppercase tracking-wide text-slate-400">Valuta</dt>
-        <dd class="text-base font-semibold text-slate-700">${escapeHtml(view.currency)}</dd>
+        <dt class="text-xs uppercase tracking-wide text-slate-400">Förfallodatum</dt>
+        <dd class="text-base font-semibold text-slate-700">${escapeHtml(formatDate(view.dueDate))}</dd>
       </div>
       <div>
         <dt class="text-xs uppercase tracking-wide text-slate-400">Fakturanr</dt>
@@ -213,8 +284,8 @@ function invoiceDetails(view: VerifyView): string {
       </div>
     </dl>
     <div>
-      <span class="text-xs uppercase tracking-wide text-slate-400">AI Granskningsrapport</span>
-      <p class="mt-1 rounded-lg border border-slate-100 bg-slate-50 p-3 text-sm leading-relaxed text-slate-600">${escapeHtml(view.reasoning)}</p>
+      <span class="text-xs uppercase tracking-wide text-slate-400">AI Forensisk granskning</span>
+      <blockquote class="mt-1 rounded-r-lg border-l-4 border-slate-300 bg-slate-50 p-3 text-sm italic leading-relaxed text-slate-600">${escapeHtml(view.reasoning)}</blockquote>
     </div>
     ${riskFactorsBlock(view.riskFactors)}`;
 }
@@ -225,7 +296,7 @@ function invoiceDetails(view: VerifyView): string {
 // is included in the POST while still preventing a double-tap on flaky mobile.
 function renderDecisionPage(view: VerifyView, token: string): string {
   const t = riskTheme(view.riskLevel);
-  const inner = `${HEADER}
+  const inner = `${HEADER}${statusBadge({ kind: "pending", level: view.riskLevel })}
     <div class="mb-5 flex items-center justify-between rounded-lg border ${t.banner} p-4">
       <div>
         <p class="text-xs font-semibold uppercase tracking-wide ${t.labelText}">${t.label}</p>
@@ -239,40 +310,56 @@ function renderDecisionPage(view: VerifyView, token: string): string {
     ${invoiceDetails(view)}
     <form method="post" action="/verify/action" class="mt-6 grid grid-cols-1 gap-3" onsubmit="setTimeout(() => { this.querySelectorAll('button').forEach(b => b.disabled = true); }, 0);">
       <input type="hidden" name="token" value="${escapeHtml(token)}">
-      <button type="submit" name="action" value="approve" class="w-full rounded-lg bg-emerald-600 px-4 py-3.5 text-base font-semibold text-white shadow-sm transition hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-50">Godkänn &amp; lås upp</button>
-      <button type="submit" name="action" value="block" class="w-full rounded-lg ${t.blockBtn} px-4 py-3.5 text-base font-semibold text-white shadow-sm transition disabled:opacity-50">Spärra faktura</button>
+      <button type="submit" name="action" value="approve" class="w-full rounded-lg bg-emerald-600 px-4 py-3.5 text-base font-semibold text-white shadow-sm transition hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-50">Godkänn &amp; Lås upp</button>
+      <button type="submit" name="action" value="block" class="w-full rounded-lg ${t.blockBtn} px-4 py-3.5 text-base font-semibold text-white shadow-sm transition disabled:opacity-50">Blockera faktura</button>
     </form>`;
   return htmlPage("Granska faktura", card(inner) + NOTE_FOOTER);
 }
 
 // Terminal state, read from the DB: approved (unlocked) or blocked (still locked).
+// `handledAt` is the magic_link_used_at stamp — when the decision was taken. The
+// data model has no user identity (bearer magic link, no login), so we show the
+// timestamp only, never a "by <user>".
 function renderResultPage(
   view: VerifyView,
   status: "approved" | "blocked",
+  handledAt: string | null,
 ): string {
+  const when = handledAt ? ` ${formatDateTime(handledAt)}` : "";
   const banner =
     status === "approved"
       ? `<div class="mb-5 rounded-lg border border-emerald-200 bg-emerald-50 p-4 text-center">
-      <p class="text-base font-bold text-emerald-800">✓ Fakturan är godkänd</p>
-      <p class="mt-1 text-sm text-emerald-700">Status har synkroniserats och låsts upp i Fortnox.</p>
+      <p class="text-base font-bold text-emerald-800">✓ Fakturan är redan hanterad</p>
+      <p class="mt-1 text-sm text-emerald-700">Godkänd${escapeHtml(when)} — upplåst och synkroniserad i Fortnox.</p>
     </div>`
       : `<div class="mb-5 rounded-lg border border-red-200 bg-red-50 p-4 text-center">
-      <p class="text-base font-bold text-red-900">✕ Fakturan har blockerats</p>
-      <p class="mt-1 text-sm text-red-700">Fakturan förblir låst och kontot är flaggat.</p>
+      <p class="text-base font-bold text-red-900">✕ Fakturan är redan hanterad</p>
+      <p class="mt-1 text-sm text-red-700">Blockerad${escapeHtml(when)} — förblir låst och kontot är flaggat.</p>
     </div>`;
 
-  const inner = `${HEADER}${banner}${invoiceDetails(view)}`;
+  const inner = `${HEADER}${statusBadge({ kind: status === "approved" ? "approved" : "blocked" })}${banner}${invoiceDetails(view)}`;
   return htmlPage(
     status === "approved" ? "Godkänd" : "Blockerad",
     card(inner) + NOTE_FOOTER,
   );
 }
 
-// Styled message for invalid / expired / already-handled / error states.
+// Support contact line for the error/expired pages. Uses config.supportEmail
+// when set (a real mailto), otherwise a generic prompt — never invents an address.
+function supportLine(): string {
+  const contact = config.supportEmail
+    ? `Behöver du hjälp? Kontakta <a class="font-semibold text-slate-700" href="mailto:${escapeHtml(config.supportEmail)}">${escapeHtml(config.supportEmail)}</a>`
+    : "Behöver du hjälp? Kontakta Shield-ID support";
+  return `<p class="mt-3 text-xs text-slate-400">${contact}.</p>`;
+}
+
+// Styled message for invalid / expired / already-handled / error states. A soft,
+// reassuring tone with a support prompt instead of a raw 4xx/5xx page.
 function renderNotice(title: string, message: string): string {
   const inner = `${HEADER}
     <h1 class="text-lg font-bold text-slate-900">${escapeHtml(title)}</h1>
-    <p class="mt-2 text-sm text-slate-600">${escapeHtml(message)}</p>`;
+    <p class="mt-2 text-sm text-slate-600">${escapeHtml(message)}</p>
+    ${supportLine()}`;
   return htmlPage(title, card(inner, "text-center") + NOTE_FOOTER);
 }
 
@@ -296,22 +383,44 @@ verifyRouter.get("/", async (req, res) => {
     if (!audit)
       return res
         .status(404)
-        .send(renderNotice("Ogiltig länk", "Länken är ogiltig."));
+        .send(
+          renderNotice(
+            "Ogiltig länk",
+            "Den här verifieringslänken känns inte igen. Den kan ha skrivits av felaktigt eller redan ersatts av en nyare.",
+          ),
+        );
     if (isExpired(audit.magic_link_expires_at)) {
       return res
         .status(410)
-        .send(renderNotice("Länk utgången", "Länken har gått ut."));
+        .send(
+          renderNotice(
+            "Länken har gått ut",
+            "Av säkerhetsskäl är varje länk giltig i 48 timmar. Fakturan ligger kvar låst i Fortnox tills den hanteras.",
+          ),
+        );
     }
 
     if (audit.status === "approved") {
       return res
         .status(200)
-        .send(renderResultPage(buildView(audit), "approved"));
+        .send(
+          renderResultPage(
+            buildView(audit),
+            "approved",
+            audit.magic_link_used_at,
+          ),
+        );
     }
     if (audit.status === "blocked") {
       return res
         .status(200)
-        .send(renderResultPage(buildView(audit), "blocked"));
+        .send(
+          renderResultPage(
+            buildView(audit),
+            "blocked",
+            audit.magic_link_used_at,
+          ),
+        );
     }
 
     // Still pending — query Fortnox in real time to catch a manual resolution.
@@ -333,13 +442,25 @@ verifyRouter.get("/", async (req, res) => {
     return res.status(200).send(renderDecisionPage(buildView(audit), token));
   } catch (error) {
     logger.error({ err: error }, "Verify GET failed");
-    return res.status(500).send(renderNotice("Fel", "Ett fel uppstod."));
+    return res
+      .status(500)
+      .send(
+        renderNotice(
+          "Något gick fel",
+          "Vi kunde tyvärr inte ladda fakturan just nu. Försök igen om en stund.",
+        ),
+      );
   }
 });
 
 // POST /verify/action — apply the admin decision, then 303-redirect to the GET
 // view. The atomic single-use claim makes a double-submit a no-op that still
 // lands on the resulting state page.
+//
+// CSRF: this is the anti-CSRF control. The 256-bit single-use token travels in
+// the POST body (not a cookie), and there is no session/ambient credential to
+// ride — so a cross-site POST can't be forged without already knowing the token.
+// The token is the synchronizer token; validating it here IS the CSRF defense.
 verifyRouter.post("/action", async (req, res) => {
   try {
     const body = req.body as Record<string, string>;
@@ -352,16 +473,31 @@ verifyRouter.post("/action", async (req, res) => {
     if (!audit)
       return res
         .status(404)
-        .send(renderNotice("Ogiltig länk", "Länken är ogiltig."));
+        .send(
+          renderNotice(
+            "Ogiltig länk",
+            "Den här verifieringslänken känns inte igen. Den kan ha skrivits av felaktigt eller redan ersatts av en nyare.",
+          ),
+        );
     if (isExpired(audit.magic_link_expires_at)) {
       return res
         .status(410)
-        .send(renderNotice("Länk utgången", "Länken har gått ut."));
+        .send(
+          renderNotice(
+            "Länken har gått ut",
+            "Av säkerhetsskäl är varje länk giltig i 48 timmar. Fakturan ligger kvar låst i Fortnox tills den hanteras.",
+          ),
+        );
     }
     if (action !== "approve" && action !== "block") {
       return res
         .status(400)
-        .send(renderNotice("Ogiltig åtgärd", "Okänd åtgärd."));
+        .send(
+          renderNotice(
+            "Ogiltig åtgärd",
+            "Åtgärden kunde inte tolkas. Gå tillbaka och välj Godkänn eller Blockera.",
+          ),
+        );
     }
 
     // Atomic single-use claim — a second click (or reload) loses here and is
@@ -415,6 +551,13 @@ verifyRouter.post("/action", async (req, res) => {
     return redirectToView(res, token);
   } catch (error) {
     logger.error({ err: error }, "Verify POST failed");
-    return res.status(500).send(renderNotice("Fel", "Ett fel uppstod."));
+    return res
+      .status(500)
+      .send(
+        renderNotice(
+          "Något gick fel",
+          "Åtgärden kunde tyvärr inte slutföras just nu. Försök igen om en stund.",
+        ),
+      );
   }
 });

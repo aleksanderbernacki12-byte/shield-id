@@ -39,6 +39,7 @@ vi.mock("../src/lib/config", () => ({
     twilio: { accountSid: "", authToken: "", fromNumber: "" },
     fortnox: { clientSecret: "", webhookSecret: "secret" },
     magicLinkSecret: "test-magic-secret",
+    supportEmail: "support@shield-id.se",
   },
 }));
 
@@ -51,6 +52,7 @@ const RAW_PAYLOAD: FortnoxWebhookPayload = {
     OrganisationNumber: "556000-0000",
     Total: 12500,
     Currency: "SEK",
+    DueDate: "2026-07-15",
     BG: "123-4567",
   },
 };
@@ -100,6 +102,30 @@ describe("GET /verify (idempotent view)", () => {
     expect(res.text).toContain("Legit Leverantör AB");
     expect(res.text).toContain("92%");
     expect(res.text).toContain('onsubmit="setTimeout');
+    // Header status badge + new button labels.
+    expect(res.text).toContain("Granskning krävs");
+    expect(res.text).toContain("Godkänn &amp; Lås upp");
+    expect(res.text).toContain("Blockera faktura");
+  });
+
+  it("renders the due date and the merged amount/currency", async () => {
+    db.findAuditByMagicLinkHash.mockResolvedValue(makeAudit());
+
+    const res = await request(app).get("/verify?token=abc");
+
+    expect(res.text).toContain("Förfallodatum");
+    expect(res.text).toContain("2026-07-15");
+    expect(res.text).toContain("SEK");
+  });
+
+  it("frames the AI reasoning as a forensic-audit quote", async () => {
+    db.findAuditByMagicLinkHash.mockResolvedValue(makeAudit());
+
+    const res = await request(app).get("/verify?token=abc");
+
+    expect(res.text).toContain("AI Forensisk granskning");
+    expect(res.text).toContain("<blockquote");
+    expect(res.text).toContain("Bankgiro changed and does not match vendor history.");
   });
 
   it("inlines a built Tailwind stylesheet — no external CDN/script — with the card layout", async () => {
@@ -171,28 +197,38 @@ describe("GET /verify (idempotent view)", () => {
     expect(res.text).not.toContain("Riskfaktorer");
   });
 
-  it("renders the approved result from DB status without calling Fortnox", async () => {
+  it("renders the approved result (with handled timestamp) from DB status without calling Fortnox", async () => {
     db.findAuditByMagicLinkHash.mockResolvedValue(
-      makeAudit({ status: "approved" }),
+      makeAudit({
+        status: "approved",
+        magic_link_used_at: "2026-06-17T10:32:00Z",
+      }),
     );
 
     const res = await request(app).get("/verify?token=abc");
 
     expect(res.status).toBe(200);
-    expect(res.text).toContain("godkänd");
+    expect(res.text).toContain("redan hanterad");
+    expect(res.text).toContain("Godkänd");
+    expect(res.text).toContain("2026-06-17");
     expect(res.text).not.toContain('action="/verify/action"');
     expect(fortnox.getInvoice).not.toHaveBeenCalled();
   });
 
-  it("renders the blocked result from DB status", async () => {
+  it("renders the blocked result (with handled timestamp) from DB status", async () => {
     db.findAuditByMagicLinkHash.mockResolvedValue(
-      makeAudit({ status: "blocked" }),
+      makeAudit({
+        status: "blocked",
+        magic_link_used_at: "2026-06-17T10:32:00Z",
+      }),
     );
 
     const res = await request(app).get("/verify?token=abc");
 
     expect(res.status).toBe(200);
-    expect(res.text).toContain("blockerats");
+    expect(res.text).toContain("redan hanterad");
+    expect(res.text).toContain("Blockerad");
+    expect(res.text).toContain("2026-06-17");
     expect(res.text).not.toContain('action="/verify/action"');
   });
 
@@ -209,7 +245,7 @@ describe("GET /verify (idempotent view)", () => {
     expect(res.text).toContain("Redan hanterad");
   });
 
-  it("returns 410 for an expired link", async () => {
+  it("returns 410 for an expired link, with friendly copy and the support contact", async () => {
     db.findAuditByMagicLinkHash.mockResolvedValue(
       makeAudit({ magic_link_expires_at: new Date(Date.now() - 1000).toISOString() }),
     );
@@ -217,6 +253,9 @@ describe("GET /verify (idempotent view)", () => {
     const res = await request(app).get("/verify?token=abc");
 
     expect(res.status).toBe(410);
+    expect(res.text).toContain("Länken har gått ut");
+    expect(res.text).toContain('mailto:support@shield-id.se');
+    expect(res.text).not.toContain("<script");
   });
 
   it("returns 404 when no token is supplied", async () => {

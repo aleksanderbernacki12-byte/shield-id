@@ -72,6 +72,9 @@ export interface AppConfig {
   sync: SyncConfig;
   magicLinkSecret: string;
   cronSecret: string;
+  // Optional support address shown on /verify error/expired pages. Empty ⇒ a
+  // generic "kontakta Shield-ID support" line is shown instead.
+  supportEmail: string;
 }
 
 function required(name: string): string {
@@ -146,4 +149,5 @@ export const config: AppConfig = {
   },
   magicLinkSecret: required("MAGIC_LINK_SECRET"),
   cronSecret: optional("CRON_SECRET"),
+  supportEmail: optional("SUPPORT_EMAIL"),
 };
