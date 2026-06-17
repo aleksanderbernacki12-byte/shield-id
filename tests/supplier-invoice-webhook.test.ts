@@ -137,6 +137,7 @@ describe("POST /fortnox/webhooks/supplier-invoices", () => {
     expect(analyze).toHaveBeenCalledWith(expect.anything(), TENANT, {
       reanalyze: false,
       useAi: true,
+      notify: true,
     });
     expect(setInvoiceAnalysisStatus).toHaveBeenCalledWith(
       TENANT.id,
@@ -156,6 +157,7 @@ describe("POST /fortnox/webhooks/supplier-invoices", () => {
     expect(analyze).toHaveBeenCalledWith(expect.anything(), TENANT, {
       reanalyze: true,
       useAi: true,
+      notify: true,
     });
   });
 
@@ -180,6 +182,7 @@ describe("POST /fortnox/webhooks/supplier-invoices", () => {
     expect(analyze).toHaveBeenCalledWith(expect.anything(), TENANT, {
       reanalyze: false,
       useAi: true,
+      notify: true,
     });
   });
 

@@ -83,15 +83,64 @@ export type PipelineOutcome =
       reanalyzed: boolean;
     };
 
+// Hybrid SMS alert filter — avoids beta-tester alert fatigue. RED always notifies;
+// YELLOW only on a large amount or a brand-new vendor; GREEN never.
+const YELLOW_SMS_AMOUNT_THRESHOLD = 50000;
+
+function shouldSendSms(
+  riskLevel: RiskLevel,
+  amount: number,
+  vendorCreated: boolean,
+): boolean {
+  if (riskLevel === "RED") return true;
+  if (riskLevel === "YELLOW") {
+    return amount >= YELLOW_SMS_AMOUNT_THRESHOLD || vendorCreated;
+  }
+  return false;
+}
+
+function buildSmsBody(
+  invoice: UniversalInvoice,
+  riskLevel: RiskLevel,
+  url: string,
+): string {
+  const head = `Shield-ID: Fakturan från ${invoice.vendor.name} på ${invoice.amount} ${invoice.currency}`;
+  return riskLevel === "RED"
+    ? `${head} har flaggats som hög risk och låsts. Granska och åtgärda direkt: ${url}`
+    : `${head} har flaggats för granskning. Öppna för att godkänna eller spärra: ${url}`;
+}
+
+// Fail-safe: a Twilio outage/timeout/credit error must never block the webhook
+// response back to Fortnox — log it and move on (CLAUDE.md §7/§8).
+async function sendSmsNotification(
+  invoice: UniversalInvoice,
+  tenant: TenantRow,
+  riskLevel: RiskLevel,
+  token: string,
+): Promise<void> {
+  try {
+    await getSmsProvider().sendSms({
+      to: tenant.admin_phone,
+      body: buildSmsBody(invoice, riskLevel, buildMagicLinkUrl(token)),
+    });
+  } catch (err) {
+    logger.error(
+      { err, externalInvoiceId: invoice.externalInvoiceId },
+      "SMS notification failed (non-blocking)",
+    );
+  }
+}
+
 // GREEN: nothing. Both flags (RED + YELLOW) mint a single-use verification token
-// and log the /verify URL via the placeholder notifier. RED additionally
-// soft-locks the invoice and sends the real SMS; YELLOW stays non-blocking
-// (CLAUDE.md §5) and only adds the silent Fortnox comment.
+// and log the /verify URL via the placeholder notifier; RED soft-locks the invoice,
+// YELLOW adds a silent Fortnox comment (non-blocking, CLAUDE.md §5). A customer SMS
+// is sent only on live webhooks (opts.notify) and only when the hybrid filter agrees.
 async function applySideEffects(
   result: DetectionResult,
   invoice: UniversalInvoice,
   tenant: TenantRow,
   auditId: string,
+  opts: { notify: boolean; vendorCreated: boolean },
 ): Promise<void> {
   if (result.riskLevel === "GREEN") return;
 
@@ -112,21 +161,22 @@ async function applySideEffects(
       externalInvoiceId: invoice.externalInvoiceId,
       status: SOFT_LOCK_STATUS,
     });
-    await getSmsProvider().sendSms({
-      to: tenant.admin_phone,
-      body:
-        `Shield-ID: Misstänkt faktura från ${invoice.vendor.name} ` +
-        `(${invoice.amount} ${invoice.currency}) har låsts. Granska: ${buildMagicLinkUrl(link.token)}`,
+  } else {
+    // YELLOW: silent Fortnox comment, no soft-lock.
+    await fortnox.addInvoiceComment({
+      tenantId: tenant.id,
+      externalInvoiceId: invoice.externalInvoiceId,
+      comment: `Shield-ID: ${result.reasoning}`,
     });
-    return;
   }
 
-  // YELLOW: silent Fortnox comment, no soft-lock.
-  await fortnox.addInvoiceComment({
-    tenantId: tenant.id,
-    externalInvoiceId: invoice.externalInvoiceId,
-    comment: `Shield-ID: ${result.reasoning}`,
-  });
+  // Customer SMS — live webhooks only, gated by the hybrid alert filter.
+  if (
+    opts.notify &&
+    shouldSendSms(result.riskLevel, invoice.amount, opts.vendorCreated)
+  ) {
+    await sendSmsNotification(invoice, tenant, result.riskLevel, link.token);
+  }
 }
 
 // Best-effort PDF metadata enrichment. The PDF is the authoritative Creator/
@@ -193,7 +243,7 @@ async function recordHistory(
 export async function analyzeAndPersist(
   invoice: UniversalInvoice,
   tenant: TenantRow,
-  opts: { reanalyze?: boolean; useAi?: boolean } = {},
+  opts: { reanalyze?: boolean; useAi?: boolean; notify?: boolean } = {},
 ): Promise<PipelineOutcome> {
   const cached = await findCachedAudit(tenant.id, invoice.externalInvoiceId);
   if (cached && !opts.reanalyze) {
@@ -246,7 +296,10 @@ export async function analyzeAndPersist(
       },
     );
     await recordHistory(enrichedInvoice, tenant.id, vendor.id, result);
-    await applySideEffects(result, enrichedInvoice, tenant, cached.id);
+    await applySideEffects(result, enrichedInvoice, tenant, cached.id, {
+      notify: opts.notify ?? false,
+      vendorCreated: created,
+    });
     return {
       status: "analyzed",
       riskLevel: result.riskLevel,
@@ -278,7 +331,10 @@ export async function analyzeAndPersist(
     await bumpDetectedVendorCount(tenant.id, FORTNOX_PLATFORM);
   }
   await recordHistory(enrichedInvoice, tenant.id, vendor.id, result);
-  await applySideEffects(result, enrichedInvoice, tenant, audit.id);
+  await applySideEffects(result, enrichedInvoice, tenant, audit.id, {
+    notify: opts.notify ?? false,
+    vendorCreated: created,
+  });
 
   return {
     status: "analyzed",

@@ -155,6 +155,7 @@ describe("analyzeAndPersist — deterministic rules", () => {
     const outcome = await analyzeAndPersist(
       invoice({ bankAccount: { type: "bankgiro", number: "99998888" } }),
       TENANT,
+      { notify: true },
     );
 
     expect(outcome.riskLevel).toBe("RED");
@@ -244,7 +245,7 @@ describe("analyzeAndPersist — AI semantic layer (useAi: true)", () => {
         ],
       }),
       TENANT,
-      { useAi: true },
+      { useAi: true, notify: true },
     );
 
     expect(outcome.riskLevel).toBe("RED");
