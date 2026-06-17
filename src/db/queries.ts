@@ -1010,3 +1010,12 @@ export async function consumeMagicLink(auditId: string): Promise<boolean> {
   if (error) throw error;
   return ((data as unknown[] | null) ?? []).length > 0;
 }
+
+/** Marks an audit's side effects (lock/comment/token/SMS) as fully applied. */
+export async function markSideEffectsApplied(auditId: string): Promise<void> {
+  const { error } = await supabase
+    .from("invoice_audits")
+    .update({ side_effects_applied_at: new Date().toISOString() })
+    .eq("id", auditId);
+  if (error) throw error;
+}

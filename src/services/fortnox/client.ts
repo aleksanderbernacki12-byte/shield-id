@@ -176,28 +176,73 @@ export class FortnoxApiClient implements FortnoxClient {
     return json.access_token;
   }
 
+  private backoffDelayMs(attempt: number): number {
+    return this.retry.baseDelayMs * 2 ** (attempt - 1);
+  }
+
+  // Honour Retry-After (seconds or HTTP-date) when Fortnox throttles us.
+  private retryAfterMs(response: Response): number | null {
+    const header = response.headers.get("Retry-After");
+    if (!header) return null;
+    const seconds = Number(header);
+    if (!Number.isNaN(seconds)) return Math.max(0, seconds * 1000);
+    const dateMs = Date.parse(header);
+    return Number.isNaN(dateMs) ? null : Math.max(0, dateMs - Date.now());
+  }
+
+  // Every Fortnox call funnels through here. Transient failures — network errors,
+  // 429 (throttle), and 5xx — are retried with exponential backoff so a soft-lock
+  // or comment write survives a blip; other 4xx fail fast. The redelivery re-drive
+  // (pipeline) is the durability backstop when even the retries are exhausted.
   private async request(
     tenantId: string,
     path: string,
     init: { method: string; body?: unknown },
   ): Promise<Response> {
     const token = await this.accessTokenFor(tenantId);
-    const response = await fetch(`${this.cfg.apiBaseUrl}${path}`, {
-      method: init.method,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: "application/json",
-        "Content-Type": "application/json",
-      },
-      body: init.body ? JSON.stringify(init.body) : undefined,
-    });
-    if (!response.ok) {
-      const text = await response.text();
-      throw new Error(
-        `Fortnox ${init.method} ${path} failed: ${response.status} ${text}`,
+
+    for (let attempt = 1; attempt <= this.retry.attempts; attempt++) {
+      const isLastAttempt = attempt === this.retry.attempts;
+      let response: Response;
+      try {
+        response = await fetch(`${this.cfg.apiBaseUrl}${path}`, {
+          method: init.method,
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: "application/json",
+            "Content-Type": "application/json",
+          },
+          body: init.body ? JSON.stringify(init.body) : undefined,
+        });
+      } catch (err) {
+        if (isLastAttempt) throw err;
+        logger.warn(
+          { method: init.method, path, attempt, err },
+          "Fortnox request network error, retrying with backoff",
+        );
+        await sleep(this.backoffDelayMs(attempt));
+        continue;
+      }
+
+      if (response.ok) return response;
+
+      const retryable = response.status === 429 || response.status >= 500;
+      if (!retryable || isLastAttempt) {
+        const text = await response.text();
+        throw new Error(
+          `Fortnox ${init.method} ${path} failed: ${response.status} ${text}`,
+        );
+      }
+
+      logger.warn(
+        { method: init.method, path, status: response.status, attempt },
+        "Fortnox request transient failure, retrying with backoff",
       );
+      await sleep(this.retryAfterMs(response) ?? this.backoffDelayMs(attempt));
     }
-    return response;
+
+    // The loop always returns or throws; this satisfies the type checker.
+    throw new Error(`Fortnox ${init.method} ${path} failed after retries`);
   }
 
   // Verified live: a Fortnox SupplierInvoice has no settable status field, so we

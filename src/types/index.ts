@@ -368,5 +368,7 @@ export interface InvoiceAuditRow {
   raw_payload: unknown;
   /** Structured deterministic-rule output; null on rows written before the column. */
   risk_factors: RiskFactor[] | null;
+  /** Set once side effects (lock/comment/token/SMS) completed; NULL ⇒ redelivery re-drives them. */
+  side_effects_applied_at: string | null;
   created_at: string;
 }

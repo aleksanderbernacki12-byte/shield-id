@@ -12,6 +12,7 @@ import {
   findIntegration,
   findRecentInvoicesForVendor,
   insertInvoiceAudit,
+  markSideEffectsApplied,
   recordBankAccount,
   recordPdfFingerprint,
   setMagicLink,
@@ -131,31 +132,32 @@ async function sendSmsNotification(
   }
 }
 
-// GREEN: nothing. Both flags (RED + YELLOW) mint a single-use verification token
-// and log the /verify URL via the placeholder notifier; RED soft-locks the invoice,
-// YELLOW adds a silent Fortnox comment (non-blocking, CLAUDE.md §5). A customer SMS
-// is sent only on live webhooks (opts.notify) and only when the hybrid filter agrees.
+// GREEN: nothing. For RED/YELLOW the order is deliberate and re-drive-safe:
+//   1. Fortnox state (RED soft-lock / YELLOW comment) — idempotent + retried in the
+//      client, so a redelivery can re-assert it. Done first so an early failure here
+//      never leaves an orphan token.
+//   2. Token + notifications, minted EXACTLY ONCE: when `existingToken` is set (a
+//      re-drive), we never re-mint (old SMS links stay valid) and never re-send (the
+//      SMS already went out on the pass that minted the token).
+//   3. markSideEffectsApplied — the final step; until it lands, a redelivery re-drives.
+// SMS is fail-safe (never throws), so an SMS failure does not block step 3.
 async function applySideEffects(
-  result: DetectionResult,
+  riskLevel: RiskLevel,
+  reasoning: string,
   invoice: UniversalInvoice,
   tenant: TenantRow,
   auditId: string,
-  opts: { notify: boolean; vendorCreated: boolean },
+  opts: {
+    notify: boolean;
+    vendorCreated: boolean;
+    existingToken: string | null;
+  },
 ): Promise<void> {
-  if (result.riskLevel === "GREEN") return;
+  if (riskLevel === "GREEN") return;
 
   const fortnox = getFortnoxClient();
 
-  const link = generateMagicLink();
-  await setMagicLink(auditId, link.tokenHash, link.expiresAt);
-  notifyVerificationLink({
-    tenant,
-    invoice,
-    riskLevel: result.riskLevel,
-    token: link.token,
-  });
-
-  if (result.riskLevel === "RED") {
+  if (riskLevel === "RED") {
     await fortnox.setInvoiceStatus({
       tenantId: tenant.id,
       externalInvoiceId: invoice.externalInvoiceId,
@@ -166,17 +168,25 @@ async function applySideEffects(
     await fortnox.addInvoiceComment({
       tenantId: tenant.id,
       externalInvoiceId: invoice.externalInvoiceId,
-      comment: `Shield-ID: ${result.reasoning}`,
+      comment: `Shield-ID: ${reasoning}`,
     });
   }
 
-  // Customer SMS — live webhooks only, gated by the hybrid alert filter.
-  if (
-    opts.notify &&
-    shouldSendSms(result.riskLevel, invoice.amount, opts.vendorCreated)
-  ) {
-    await sendSmsNotification(invoice, tenant, result.riskLevel, link.token);
+  if (!opts.existingToken) {
+    const link = generateMagicLink();
+    await setMagicLink(auditId, link.tokenHash, link.expiresAt);
+    notifyVerificationLink({ tenant, invoice, riskLevel, token: link.token });
+
+    // Customer SMS — live webhooks only, gated by the hybrid alert filter.
+    if (
+      opts.notify &&
+      shouldSendSms(riskLevel, invoice.amount, opts.vendorCreated)
+    ) {
+      await sendSmsNotification(invoice, tenant, riskLevel, link.token);
+    }
   }
+
+  await markSideEffectsApplied(auditId);
 }
 
 // Best-effort PDF metadata enrichment. The PDF is the authoritative Creator/
@@ -247,6 +257,27 @@ export async function analyzeAndPersist(
 ): Promise<PipelineOutcome> {
   const cached = await findCachedAudit(tenant.id, invoice.externalInvoiceId);
   if (cached && !opts.reanalyze) {
+    // Redelivery re-drive: a non-GREEN audit whose side effects never completed
+    // (e.g. a transient Fortnox failure on the first delivery) gets them re-applied
+    // idempotently here — reusing the stored token hash, never re-minting — instead
+    // of being permanently stranded by idempotency.
+    if (
+      cached.risk_level !== "GREEN" &&
+      cached.side_effects_applied_at === null
+    ) {
+      await applySideEffects(
+        cached.risk_level,
+        cached.ai_reasoning ?? "",
+        invoice,
+        tenant,
+        cached.id,
+        {
+          notify: opts.notify ?? false,
+          vendorCreated: false,
+          existingToken: cached.magic_link_token,
+        },
+      );
+    }
     return {
       status: "cached",
       riskLevel: cached.risk_level,
@@ -296,10 +327,18 @@ export async function analyzeAndPersist(
       },
     );
     await recordHistory(enrichedInvoice, tenant.id, vendor.id, result);
-    await applySideEffects(result, enrichedInvoice, tenant, cached.id, {
-      notify: opts.notify ?? false,
-      vendorCreated: created,
-    });
+    await applySideEffects(
+      result.riskLevel,
+      result.reasoning,
+      enrichedInvoice,
+      tenant,
+      cached.id,
+      {
+        notify: opts.notify ?? false,
+        vendorCreated: created,
+        existingToken: null,
+      },
+    );
     return {
       status: "analyzed",
       riskLevel: result.riskLevel,
@@ -331,10 +370,18 @@ export async function analyzeAndPersist(
     await bumpDetectedVendorCount(tenant.id, FORTNOX_PLATFORM);
   }
   await recordHistory(enrichedInvoice, tenant.id, vendor.id, result);
-  await applySideEffects(result, enrichedInvoice, tenant, audit.id, {
-    notify: opts.notify ?? false,
-    vendorCreated: created,
-  });
+  await applySideEffects(
+    result.riskLevel,
+    result.reasoning,
+    enrichedInvoice,
+    tenant,
+    audit.id,
+    {
+      notify: opts.notify ?? false,
+      vendorCreated: created,
+      existingToken: null,
+    },
+  );
 
   return {
     status: "analyzed",

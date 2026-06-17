@@ -29,6 +29,7 @@ const db = vi.hoisted(() => ({
   recordPdfFingerprint: vi.fn(),
   bumpDetectedVendorCount: vi.fn(),
   setMagicLink: vi.fn(),
+  markSideEffectsApplied: vi.fn(),
 }));
 const ai = vi.hoisted(() => ({ assessInvoiceRisk: vi.fn() }));
 const fortnox = vi.hoisted(() => ({

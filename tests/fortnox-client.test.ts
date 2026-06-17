@@ -416,3 +416,74 @@ describe("FortnoxApiClient — getInvoicePdf via file connections", () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 });
+
+describe("FortnoxApiClient — request() retry on transient failures", () => {
+  beforeEach(() => {
+    db.acquireFortnoxTokenLock.mockResolvedValue(lock());
+  });
+
+  it("retries a 429 and succeeds on the next attempt", async () => {
+    let n = 0;
+    const fetchMock = vi.fn(async () => {
+      n += 1;
+      return n === 1
+        ? new Response("slow down", { status: 429 })
+        : jsonResponse({ SupplierInvoice: {} });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await newClient().setInvoiceStatus({
+      tenantId: TENANT_ID,
+      externalInvoiceId: INVOICE_ID,
+      status: "Ej klar",
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries a network error and succeeds on the next attempt", async () => {
+    let n = 0;
+    const fetchMock = vi.fn(async () => {
+      n += 1;
+      if (n === 1) throw new Error("ECONNRESET");
+      return jsonResponse({ SupplierInvoice: {} });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await newClient().addInvoiceComment({
+      tenantId: TENANT_ID,
+      externalInvoiceId: INVOICE_ID,
+      comment: "x",
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("exhausts retries on a persistent 5xx and throws", async () => {
+    const fetchMock = vi.fn(async () => new Response("boom", { status: 503 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(
+      newClient().setInvoiceStatus({
+        tenantId: TENANT_ID,
+        externalInvoiceId: INVOICE_ID,
+        status: "Ej klar",
+      }),
+    ).rejects.toThrow(/503/);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("fails fast on a non-retryable 4xx (no retries)", async () => {
+    const fetchMock = vi.fn(async () => new Response("bad", { status: 400 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(
+      newClient().setInvoiceStatus({
+        tenantId: TENANT_ID,
+        externalInvoiceId: INVOICE_ID,
+        status: "Ej klar",
+      }),
+    ).rejects.toThrow(/400/);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});

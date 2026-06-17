@@ -1,5 +1,7 @@
+import { config } from "../../lib/config";
 import { logger } from "../../lib/logger";
 import { buildMagicLinkUrl } from "../../lib/magic-link";
+import { redactToken } from "../../lib/redact";
 import type { RiskLevel, TenantRow, UniversalInvoice } from "../../types";
 
 // Placeholder notification channel for the async warning system. Whenever a flag
@@ -15,13 +17,15 @@ export function notifyVerificationLink(params: {
   token: string;
 }): void {
   const url = buildMagicLinkUrl(params.token);
+  // The token is a credential — never log the live link in production. In local
+  // development the full link is kept (in the message string) so it stays clickable.
+  const safeUrl = config.nodeEnv === "development" ? url : redactToken(url);
   logger.info(
     {
       tenantId: params.tenant.id,
       externalInvoiceId: params.invoice.externalInvoiceId,
       riskLevel: params.riskLevel,
-      verifyUrl: url,
     },
-    `[NOTIFY] ${params.riskLevel} invoice from ${params.invoice.vendor.name} — review: ${url}`,
+    `[NOTIFY] ${params.riskLevel} invoice from ${params.invoice.vendor.name} — review: ${safeUrl}`,
   );
 }

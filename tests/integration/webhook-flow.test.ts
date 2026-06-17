@@ -137,6 +137,7 @@ vi.mock("../../src/db/queries", async () => {
     setBankAccountTrust: vi.fn(async () => {}),
     updateInvoiceAuditStatus: vi.fn(async () => {}),
     setMagicLink: vi.fn(async () => {}),
+    markSideEffectsApplied: vi.fn(async () => {}),
     findAuditByMagicLinkHash: vi.fn(async () => null),
     consumeMagicLink: vi.fn(async () => true),
   };

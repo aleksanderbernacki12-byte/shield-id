@@ -55,6 +55,12 @@ describe('verifyFortnoxSignature', () => {
     expect(verifyFortnoxSignature(payload, fortnoxSignature, '')).toBe(false);
   });
 
+  it('fails closed: an empty secret rejects even a signature forged with an empty key', () => {
+    // Without the explicit empty-secret guard, HMAC("") would be forgeable by anyone.
+    const forged = createHmac('sha256', '').update(payload, 'utf8').digest('hex');
+    expect(verifyFortnoxSignature(payload, forged, '')).toBe(false);
+  });
+
   it('rejects when the payload has been modified', () => {
     expect(verifyFortnoxSignature('{"event":"x"}', fortnoxSignature, secret)).toBe(false);
   });

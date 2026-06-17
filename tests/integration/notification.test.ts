@@ -9,6 +9,7 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 import { analyzeAndPersist } from "../../src/services/fortnox/pipeline";
 import type {
   AiRiskAssessment,
+  InvoiceAuditRow,
   RiskLevel,
   TenantRow,
   UniversalInvoice,
@@ -31,6 +32,7 @@ const db = vi.hoisted(() => ({
   recordPdfFingerprint: vi.fn(),
   bumpDetectedVendorCount: vi.fn(),
   setMagicLink: vi.fn(),
+  markSideEffectsApplied: vi.fn(),
 }));
 const ai = vi.hoisted(() => ({ assessInvoiceRisk: vi.fn() }));
 const fortnox = vi.hoisted(() => ({
@@ -224,5 +226,85 @@ describe("SMS notification — hybrid alert filter", () => {
       analyzeAndPersist(invoice(), TENANT, { useAi: true, notify: true }),
     ).resolves.toMatchObject({ status: "analyzed", riskLevel: "RED" });
     expect(sms.sendSms).toHaveBeenCalledTimes(1);
+  });
+});
+
+function cachedAudit(over: Partial<InvoiceAuditRow> = {}): InvoiceAuditRow {
+  return {
+    id: "audit-cached",
+    tenant_id: TENANT.id,
+    vendor_id: VENDOR.id,
+    external_invoice_id: "INV-100",
+    risk_level: "RED",
+    ai_risk_score: 0.9,
+    ai_reasoning: "Tidigare RED-bedömning.",
+    status: "pending",
+    magic_link_token: null,
+    magic_link_expires_at: null,
+    magic_link_used_at: null,
+    amount: 10000,
+    currency: "SEK",
+    layout_hash: null,
+    raw_payload: {},
+    risk_factors: null,
+    side_effects_applied_at: null,
+    created_at: new Date().toISOString(),
+    ...over,
+  };
+}
+
+describe("redelivery re-drive of incomplete side effects", () => {
+  it("re-drives a non-GREEN audit whose side effects never completed: re-asserts the lock, mints once, sends SMS", async () => {
+    // First delivery left side_effects_applied_at NULL and no token (e.g. Fortnox
+    // 5xx before minting). The redelivery completes the work.
+    db.findInvoiceAudit.mockResolvedValue(
+      cachedAudit({ magic_link_token: null, side_effects_applied_at: null }),
+    );
+
+    const outcome = await analyzeAndPersist(invoice(), TENANT, { notify: true });
+
+    expect(outcome.status).toBe("cached");
+    // Re-driven, not re-analyzed: no AI, no new audit row.
+    expect(ai.assessInvoiceRisk).not.toHaveBeenCalled();
+    expect(db.insertInvoiceAudit).not.toHaveBeenCalled();
+    expect(fortnox.setInvoiceStatus).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "Ej klar" }),
+    );
+    expect(db.setMagicLink).toHaveBeenCalledTimes(1);
+    expect(sms.sendSms).toHaveBeenCalledTimes(1);
+    expect(db.markSideEffectsApplied).toHaveBeenCalledWith("audit-cached");
+  });
+
+  it("reuses an existing token on re-drive: never re-mints, never re-sends SMS", async () => {
+    // Token already minted (and its SMS already sent) on the prior pass; only the
+    // final flag write failed. Re-drive must not invalidate the live link.
+    db.findInvoiceAudit.mockResolvedValue(
+      cachedAudit({
+        magic_link_token: "already-minted-hash",
+        side_effects_applied_at: null,
+      }),
+    );
+
+    const outcome = await analyzeAndPersist(invoice(), TENANT, { notify: true });
+
+    expect(outcome.status).toBe("cached");
+    expect(fortnox.setInvoiceStatus).toHaveBeenCalledTimes(1);
+    expect(db.setMagicLink).not.toHaveBeenCalled();
+    expect(sms.sendSms).not.toHaveBeenCalled();
+    expect(db.markSideEffectsApplied).toHaveBeenCalledWith("audit-cached");
+  });
+
+  it("does not re-drive once side effects are marked applied", async () => {
+    db.findInvoiceAudit.mockResolvedValue(
+      cachedAudit({ side_effects_applied_at: new Date().toISOString() }),
+    );
+
+    const outcome = await analyzeAndPersist(invoice(), TENANT, { notify: true });
+
+    expect(outcome.status).toBe("cached");
+    expect(fortnox.setInvoiceStatus).not.toHaveBeenCalled();
+    expect(db.setMagicLink).not.toHaveBeenCalled();
+    expect(sms.sendSms).not.toHaveBeenCalled();
+    expect(db.markSideEffectsApplied).not.toHaveBeenCalled();
   });
 });
